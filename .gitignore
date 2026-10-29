@@ -1,0 +1,22 @@
+# Build output
+build/
+bin/
+*.exe
+*.obj
+*.o
+*.a
+*.dll
+
+# Temporary and test artifacts
+*.tmp
+*.tsv
+data/
+
+# IDE / Editor files
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
