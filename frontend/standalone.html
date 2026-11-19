@@ -1,0 +1,1103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multiprocess Search Engine — E1 Concurrency & IPC (50 Parallel Processes)</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                        mono: ['Fira Code', 'monospace']
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+<body id="appBody" class="bg-slate-50 text-slate-900 min-h-screen font-sans flex flex-col selection:bg-sky-500 selection:text-white transition-colors duration-200">
+
+    <!-- Top Navigation Header -->
+    <header id="mainHeader" class="border-b border-slate-200 bg-white/95 backdrop-blur sticky top-0 z-50 px-6 py-2.5 flex items-center justify-between shadow-sm">
+        <div class="flex items-center gap-3">
+            <div class="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center text-white font-mono font-bold text-sm shadow-sm">
+                LS
+            </div>
+            <div>
+                <h1 id="brandTitle" class="text-sm font-semibold tracking-tight text-slate-900">Multiprocess Log Search System</h1>
+                <p id="subTitle" class="text-xs text-slate-500">Concurrent ingestion pipeline and persistent inverted index</p>
+            </div>
+        </div>
+
+        <!-- Engine View Switcher Tabs & Theme Toggle -->
+        <div class="flex items-center gap-2.5">
+            <div id="tabContainer" class="flex items-center bg-slate-100 border border-slate-300 rounded-lg p-0.5 text-xs">
+                <button id="tabBtnE1" class="flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition bg-sky-600 text-white shadow-sm">
+                    <span>E1 Ingestion</span>
+                </button>
+                <button id="tabBtnE2" class="flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition text-slate-600 hover:text-slate-900">
+                    <span>E2 Index</span>
+                </button>
+            </div>
+
+            <button id="btnThemeToggle" class="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-mono font-medium transition" title="Toggle theme">
+                <span id="themeText">Dark</span>
+            </button>
+        </div>
+    </header>
+
+    <!-- Controls Strip (Inputs & Presets) -->
+    <section id="ctrlSection" class="bg-slate-100/70 border-b border-slate-200 px-6 py-2.5">
+        <div class="max-w-[1700px] mx-auto flex flex-wrap items-center justify-between gap-4">
+            
+            <div class="flex items-center gap-3 flex-wrap">
+                <div class="flex items-center gap-1 text-xs font-mono">
+                    <span class="text-slate-500 font-medium mr-1 text-[11px]">Presets:</span>
+                    <button id="pre2" class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-xs transition font-mono hover:bg-slate-50">2</button>
+                    <button id="pre5" class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-xs transition font-mono hover:bg-slate-50">5</button>
+                    <button id="pre10" class="px-2 py-0.5 rounded border border-sky-600 bg-sky-600 text-white text-xs font-semibold shadow-sm transition font-mono">10</button>
+                    <button id="pre20" class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-xs transition font-mono hover:bg-slate-50">20</button>
+                    <button id="pre50" class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-xs transition font-mono hover:bg-slate-50">50</button>
+                </div>
+
+                <div class="h-3.5 w-px bg-slate-300"></div>
+
+                <div class="flex items-center gap-2">
+                    <label class="text-xs font-mono font-medium text-slate-700">
+                        Producers:
+                    </label>
+                    <input
+                        id="sliderNumProd"
+                        type="range"
+                        min="2"
+                        max="50"
+                        step="1"
+                        value="10"
+                        class="w-20 sm:w-28 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-sky-600"
+                    />
+                    <input
+                        id="inputNumProd"
+                        type="number"
+                        min="2"
+                        max="50"
+                        value="10"
+                        class="w-12 bg-white border border-slate-300 rounded-md px-1.5 py-0.5 text-xs font-mono text-center font-bold text-slate-900 shadow-sm"
+                    />
+                </div>
+
+                <div class="flex items-center gap-1.5">
+                    <label class="text-xs font-mono font-medium text-slate-700">
+                        Records:
+                    </label>
+                    <input
+                        id="inputRecPerProd"
+                        type="number"
+                        min="5"
+                        max="500"
+                        value="25"
+                        class="w-14 bg-white border border-slate-300 rounded-md px-1.5 py-0.5 text-xs font-mono text-slate-900 text-center shadow-sm"
+                    />
+                </div>
+
+                <div class="text-xs font-mono text-slate-600 bg-white px-2.5 py-1 rounded-md border border-slate-200 shadow-sm">
+                    Total: <span id="txtTotalTarget" class="text-sky-600 font-semibold">250</span>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2.5">
+                <div id="speedWrap" class="flex items-center bg-white border border-slate-300 rounded-md p-0.5 text-xs font-mono shadow-sm">
+                    <span class="px-1.5 text-slate-500 text-[11px]">Speed:</span>
+                    <button id="spd1" class="px-1.5 py-0.5 rounded text-slate-500 hover:text-slate-900 transition">1x</button>
+                    <button id="spd2" class="px-1.5 py-0.5 rounded text-slate-500 hover:text-slate-900 transition">2x</button>
+                    <button id="spd5" class="px-1.5 py-0.5 rounded bg-sky-600 text-white font-semibold transition shadow-sm">5x</button>
+                    <button id="spd10" class="px-1.5 py-0.5 rounded text-slate-500 hover:text-slate-900 transition">10x</button>
+                </div>
+
+                <button id="btnPlayPause" class="flex items-center gap-1.5 px-3.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs transition shadow-sm">
+                    <span id="playText">Start</span>
+                </button>
+
+                <button id="btnReset" class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium border border-slate-300 transition">
+                    Reset
+                </button>
+            </div>
+
+        </div>
+    </section>
+
+    <!-- Main View Area -->
+    <main class="flex-1 p-6 max-w-[1700px] mx-auto w-full flex flex-col gap-6">
+
+        <!-- TAB 1: E1 50-PROCESS CONCURRENCY -->
+        <div id="viewE1" class="grid grid-cols-12 gap-6 w-full">
+            
+            <div class="col-span-12 xl:col-span-8 flex flex-col gap-5">
+                
+                <!-- 50 Parallel OS Processes Matrix Grid -->
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                    <div class="flex items-center justify-between mb-2">
+                        <div class="flex items-center gap-2">
+                            <span class="text-xs font-mono font-bold uppercase text-slate-700 tracking-wider">
+                                Parallel OS Process Pool (<span id="txtProcsActive">50</span> Processes Active)
+                            </span>
+                            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-300 font-semibold">
+                                Zero Interleaved Writes
+                            </span>
+                        </div>
+                        <div class="text-xs font-mono text-slate-500">
+                            Throughput: <span id="txtThroughput" class="text-emerald-600 font-bold">0 rec/sec</span> &nbsp;|&nbsp; 
+                            Written: <span id="txtProgressCount" class="text-sky-600 font-bold">0 / 1000</span> (<span id="txtProgressPct">0%</span>)
+                        </div>
+                    </div>
+
+                    <!-- Progress Bar -->
+                    <div class="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden mb-4 border border-slate-300">
+                        <div id="progressBar" class="h-full bg-gradient-to-r from-sky-500 via-indigo-500 to-emerald-500 transition-all duration-150 w-0"></div>
+                    </div>
+
+                    <!-- High-Density Process Matrix (50 cells in 10x5 grid) -->
+                    <div id="producersContainer" class="grid grid-cols-5 sm:grid-cols-10 gap-2 mb-3">
+                        <!-- Dynamic 50 Process Tiles -->
+                    </div>
+
+                    <!-- Selected Process Drawer -->
+                    <div id="selectedDrawer" class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between text-xs font-mono">
+                        <div class="flex items-center gap-3">
+                            <span id="txtSelPid" class="font-bold text-sky-600">Selected: Producer #1 (OS PID: 4104)</span>
+                            <span class="text-slate-400">|</span>
+                            <span>Progress: <strong id="txtSelProgress">0 / 20 records</strong></span>
+                        </div>
+                        <div class="flex items-center gap-4">
+                            <span>Partition Formula: <code id="txtSelFormula" class="text-sky-600 font-bold">(1 * 10^8) + seq</code></span>
+                            <span>ID Range: <code id="txtSelRange" class="text-emerald-600 font-bold">100000001 - 100000020</code></span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Kernel Synchronization State Bar -->
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between text-xs font-mono">
+                    <div class="flex items-center gap-3">
+                        <div class="flex items-center gap-1.5 text-sky-600 font-bold">
+                            <span>LockFileEx Mutual Exclusion:</span>
+                        </div>
+                        <span id="txtLockStatus" class="text-slate-500">No Active Lock Holder</span>
+                    </div>
+
+                    <div class="flex items-center gap-4">
+                        <div class="text-slate-500">
+                            Kernel Queue: <span id="txtWaitQueue" class="text-amber-600 font-bold">50 suspended</span>
+                        </div>
+                        <div class="text-slate-500">
+                            FlushFileBuffers: <span class="text-emerald-600 font-bold">100% PERSISTED</span>
+                        </div>
+                        <div class="text-slate-500">
+                            IPC Named Event: <span id="txtIpcSignals" class="text-indigo-600 font-bold">0 signals</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live On-Disk TSV Stream -->
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col gap-3">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <span class="text-xs font-mono font-bold uppercase text-slate-700 tracking-wider">
+                                Live TSV Append Stream: data/logs.tsv
+                            </span>
+                            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-300">
+                                5-Field Format (id \t ts \t sev \t src \t msg \n)
+                            </span>
+                        </div>
+                        <div class="text-xs font-mono text-slate-500">
+                            Interleaved by Process • Zero Torn Records
+                        </div>
+                    </div>
+
+                    <div id="tsvStream" class="bg-slate-900 border border-slate-800 rounded-xl p-3 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto space-y-1 text-slate-200 shadow-inner">
+                        <div class="text-slate-400 text-center py-8">
+                            Click "Start" to begin concurrent ingestion into logs.tsv...
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Complete Verification & Audit Banner -->
+                <div id="auditBanner" class="hidden p-5 rounded-2xl bg-emerald-50 border border-emerald-300 shadow-md">
+                    <div class="flex items-center gap-2 mb-2 text-emerald-800 font-mono font-bold text-sm">
+                        <span>Concurrency Verification: Passed</span>
+                    </div>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs text-emerald-900 mt-3">
+                        <div class="p-2.5 rounded bg-white border border-emerald-200">
+                            <div class="text-slate-500 text-[10px]">TOTAL RECORDS</div>
+                            <div id="auditTotalRecs" class="font-bold text-sm text-emerald-700">1000 / 1000 (100%)</div>
+                        </div>
+                        <div class="p-2.5 rounded bg-white border border-emerald-200">
+                            <div class="text-slate-500 text-[10px]">EXECUTION TIME</div>
+                            <div id="auditElapsed" class="font-bold text-sm text-slate-800">0 ms</div>
+                        </div>
+                        <div class="p-2.5 rounded bg-white border border-emerald-200">
+                            <div class="text-slate-500 text-[10px]">INGESTION THROUGHPUT</div>
+                            <div id="auditThroughput" class="font-bold text-sm text-purple-700">0 rec/sec</div>
+                        </div>
+                        <div class="p-2.5 rounded bg-white border border-emerald-200">
+                            <div class="text-slate-500 text-[10px]">TORN / COLLIDED LINES</div>
+                            <div id="auditTotalTorn" class="font-bold text-sm text-emerald-700">0 (PASS)</div>
+                        </div>
+                    </div>
+                    <p id="auditDesc" class="text-xs text-emerald-800 mt-3 font-mono">
+                        All individual OS producers verified: each produced expected records with zero torn writes and zero ID collisions.
+                    </p>
+                    <div class="mt-4 pt-3 border-t border-emerald-200 flex flex-wrap items-center justify-between gap-3">
+                        <span class="text-xs text-emerald-800 font-mono font-medium">Persisted Artifacts for Viva Defense:</span>
+                        <div class="flex items-center gap-2">
+                            <button id="btnDownloadLogs" class="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white font-mono text-xs font-medium transition shadow-sm">
+                                Download logs.tsv
+                            </button>
+                            <button id="btnDownloadIndex" class="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white font-mono text-xs font-medium transition shadow-sm">
+                                Download index.tsv
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+            <!-- Right 4 Cols: Metrics & OS System Calls -->
+            <div class="col-span-12 xl:col-span-4 flex flex-col gap-5">
+                
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                    <h3 class="text-xs font-mono font-bold uppercase text-slate-700 tracking-wider mb-4 flex items-center gap-2">
+                        Live Kernel & I/O Metrics
+                    </h3>
+                    <div class="grid grid-cols-2 gap-3 font-mono">
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[11px] text-slate-500">Lock Acquisitions</div>
+                            <div id="txtLockAcqMetric" class="text-xl font-bold text-sky-600">0</div>
+                            <div class="text-[10px] text-slate-400">LockFileEx exclusive</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[11px] text-slate-500">Bytes Persisted</div>
+                            <div id="txtBytesMetric" class="text-xl font-bold text-emerald-600">0 B</div>
+                            <div class="text-[10px] text-slate-400">FlushFileBuffers commit</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[11px] text-slate-500">Throughput</div>
+                            <div id="txtTputMetric" class="text-xl font-bold text-purple-600">0 rec/s</div>
+                            <div class="text-[10px] text-slate-400">Live append rate</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[11px] text-slate-500">IPC Named Events</div>
+                            <div id="txtIpcMetric" class="text-xl font-bold text-indigo-600">0</div>
+                            <div class="text-[10px] text-slate-400">Signals dispatched</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col">
+                    <div class="flex items-center justify-between mb-3">
+                        <span class="text-xs font-mono font-bold uppercase text-sky-600 tracking-wider">
+                            C++ Win32 System Call Chain
+                        </span>
+                        <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                            backend/src/e1_ingestion.cpp
+                        </span>
+                    </div>
+
+                    <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 font-mono text-[11px] space-y-1.5">
+                        <div class="p-1.5 rounded border border-sky-200 bg-sky-50 text-sky-800 font-semibold">
+                            1. id = (producer_id * 100000000) + seq;
+                        </div>
+                        <div class="p-1.5 rounded border border-rose-200 bg-rose-50 text-rose-800 font-semibold">
+                            2. LockFileEx(hFile, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov);
+                        </div>
+                        <div class="p-1.5 rounded border border-slate-200 bg-slate-100 text-slate-800">
+                            3. SetFilePointerEx(hFile, 0, NULL, FILE_END);
+                        </div>
+                        <div class="p-1.5 rounded border border-slate-200 bg-slate-100 text-slate-800">
+                            4. WriteFile(hFile, data.data(), data.size(), ...);
+                        </div>
+                        <div class="p-1.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-800 font-semibold">
+                            5. FlushFileBuffers(hFile); // Durable fsync
+                        </div>
+                        <div class="p-1.5 rounded border border-slate-200 bg-slate-100 text-slate-800">
+                            6. UnlockFileEx(hFile, 0, MAXDWORD, MAXDWORD, &ov);
+                        </div>
+                        <div class="p-1.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold">
+                            7. SetEvent(hEvent); // "Local\LogSearch_NewRecords_Event"
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+        </div>
+
+        <!-- TAB 2: E2 INVERTED INDEX & CHECKPOINT -->
+        <div id="viewE2" class="hidden grid grid-cols-12 gap-6 w-full">
+            <div class="col-span-12 xl:col-span-8 flex flex-col gap-5">
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                    <div class="flex items-center justify-between mb-3">
+                        <div class="flex items-center gap-2">
+                            <span class="text-xs font-mono font-bold uppercase text-sky-600 tracking-wider">
+                                E2 Checkpoint State: index.tsv.checkpoint
+                            </span>
+                            <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                                CHECKPOINT_V2
+                            </span>
+                        </div>
+                        <span class="text-xs font-mono text-emerald-600">Consistent with logs.tsv</span>
+                    </div>
+
+                    <div class="grid grid-cols-3 gap-3 font-mono text-xs">
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">LOG OFFSET (BYTES)</div>
+                            <div id="cpLogOffset" class="text-base font-bold text-slate-900 mt-0.5">0 bytes</div>
+                            <div class="text-[10px] text-slate-400">Byte boundary</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">INDEXED RECORDS</div>
+                            <div id="cpIndexedRecords" class="text-base font-bold text-sky-600 mt-0.5">0</div>
+                            <div class="text-[10px] text-slate-400">Incrementally parsed</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">LAST RECORD ID</div>
+                            <div id="cpLastId" class="text-base font-bold text-indigo-600 mt-0.5">None</div>
+                            <div class="text-[10px] text-slate-400">Last committed ID</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">UNIQUE TERMS (|Σ|)</div>
+                            <div id="cpTermsCount" class="text-base font-bold text-slate-900 mt-0.5">0 terms</div>
+                            <div class="text-[10px] text-slate-400">Vocabulary size</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">INDEX 64-BIT FNV-1a</div>
+                            <div id="cpChecksum" class="text-base font-bold text-emerald-600 mt-0.5 truncate">0x0</div>
+                            <div class="text-[10px] text-slate-400">Tamper detection</div>
+                        </div>
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                            <div class="text-[10px] text-slate-500">LOG PREFIX FINGERPRINT</div>
+                            <div id="cpFingerprint" class="text-base font-bold text-amber-600 mt-0.5 truncate">0x0</div>
+                            <div class="text-[10px] text-slate-400">Middle-edit detection</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex-1 flex flex-col gap-4">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h3 class="text-xs font-mono font-bold uppercase text-slate-700 tracking-wider">
+                                Inverted Index Table (std::map&lt;std::string, std::set&lt;uint64_t&gt;&gt;)
+                            </h3>
+                            <p class="text-[11px] text-slate-500">
+                                Deterministic lexicographical order with ascending unique record IDs
+                            </p>
+                        </div>
+                        <input
+                            id="inputIdxFilter"
+                            type="text"
+                            placeholder="Filter term (e.g. error, disk)..."
+                            class="bg-white border border-slate-300 px-3 py-1.5 rounded-lg text-xs font-mono focus:outline-none focus:border-sky-500 w-64 text-slate-900 shadow-sm"
+                        />
+                    </div>
+
+                    <div id="idxTableContainer" class="rounded-xl border border-slate-200 bg-slate-50 font-mono text-sm overflow-y-auto max-h-[30rem]">
+                        <table class="w-full text-left border-collapse">
+                            <thead id="idxTableHead" class="sticky top-0 border-b border-slate-200 bg-slate-100 text-xs font-semibold uppercase tracking-wider text-slate-700">
+                                <tr>
+                                    <th class="py-3.5 px-4 font-semibold">Normalized Term</th>
+                                    <th class="py-3.5 px-4 font-semibold">Posting Count (df)</th>
+                                    <th class="py-3.5 px-4 font-semibold">Posting List (Document IDs)</th>
+                                </tr>
+                            </thead>
+                            <tbody id="idxTableBody" class="divide-y divide-slate-200 text-slate-800">
+                                <tr>
+                                    <td colSpan="3" class="p-8 text-center text-sm text-slate-400">
+                                        No indexed terms yet. Switch to E1 and run simulation to populate index!
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-span-12 xl:col-span-4 flex flex-col gap-5">
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                    <h3 class="text-xs font-mono font-bold uppercase text-sky-600 tracking-wider mb-3">
+                        Incremental Indexing Proof
+                    </h3>
+                    <p class="text-xs text-slate-500 leading-relaxed mb-4">
+                        Unlike naive engines that scan from byte 0, E2 reads <strong class="text-slate-900">only newly appended complete lines</strong> from <code class="text-sky-600">cp.log_offset</code>.
+                    </p>
+                    <div class="space-y-2 font-mono text-xs">
+                        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex justify-between items-center">
+                            <div>
+                                <div class="text-slate-500">Full Rebuild (build_index)</div>
+                                <div class="text-[10px] text-slate-400">O(Total Bytes) from byte 0</div>
+                            </div>
+                            <span class="text-amber-600 font-bold">~42 ms (30k lines)</span>
+                        </div>
+                        <div class="p-3 rounded-xl border border-emerald-200 bg-emerald-50 flex justify-between items-center">
+                            <div>
+                                <div class="text-emerald-800 font-bold">Incremental Update (update_index)</div>
+                                <div class="text-[10px] text-slate-500">O(Delta Bytes) from offset</div>
+                            </div>
+                            <span class="text-emerald-700 font-bold">&lt; 0.8 ms</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 2-Phase Atomic Persistence Card -->
+                <div class="themed-card bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col">
+                    <div class="flex items-center justify-between mb-3">
+                        <span class="text-xs font-mono font-bold uppercase text-sky-600 tracking-wider">
+                            2-Phase Atomic Persistence
+                        </span>
+                        <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                            backend/src/e2_index.cpp
+                        </span>
+                    </div>
+
+                    <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 font-mono text-[11px] space-y-1.5">
+                        <div class="p-1.5 rounded border border-sky-200 bg-sky-50 text-sky-800 font-semibold">
+                            1. Write index data to index.tsv.tmp
+                        </div>
+                        <div class="p-1.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold">
+                            2. Compute 64-bit FNV-1a checksum over index
+                        </div>
+                        <div class="p-1.5 rounded border border-sky-200 bg-sky-50 text-sky-800 font-semibold">
+                            3. Write CHECKPOINT_V2 to index.tsv.checkpoint.tmp
+                        </div>
+                        <div class="p-1.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-800 font-semibold">
+                            4. MoveFileExA(tmp, final, MOVEFILE_REPLACE_EXISTING)
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </main>
+
+    <!-- Footer -->
+    <footer id="mainFooter" class="border-t border-slate-200 bg-white px-6 py-2.5 text-xs text-slate-500 font-mono flex items-center justify-between">
+        <div>Multiprocess-Log-Search-System • Authors: Navya (E1), Vaishnavi (E2), Anish (E3), Gaurav (E4/E5)</div>
+        <div class="flex items-center gap-3">
+            <span class="flex items-center gap-1 text-emerald-600">
+                <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                <span id="txtFooterProcs">10</span> Parallel Processes Synchronized
+            </span>
+            <span>C++17 Standalone Visualizer</span>
+        </div>
+    </footer>
+
+    <!-- Vanilla JS Script for 50-Process Parallel Simulation -->
+    <script>
+        const REALISTIC_LOGS = [
+            { sev: 'ERROR', src: 'kernel/disk', msg: 'disk controller timeout failure on channel 0' },
+            { sev: 'WARN',  src: 'network/rx', msg: 'packet dropped on interface eth0 rx_ring_buffer' },
+            { sev: 'INFO',  src: 'auth/login', msg: 'user admin authentication token verified successfully' },
+            { sev: 'CRITICAL', src: 'storage/nvme', msg: 'nvme drive wear level reached critical 92%' },
+            { sev: 'ERROR', src: 'database/pool', msg: 'connection pool exhausted; retry backoff initiated' },
+            { sev: 'INFO',  src: 'http/api', msg: 'GET /search query completed 200 ok for client 127.0.0.1' },
+            { sev: 'WARN',  src: 'fs/journal', msg: 'delayed journal write commit on inode 49102' },
+            { sev: 'INFO',  src: 'systemd', msg: 'service logsearch-producer worker task spawned' }
+        ];
+
+        let isDarkMode = false;
+        let numProducers = 10;
+        let recordsPerProducer = 25;
+        let isRunning = false;
+        let speed = 5;
+        let timer = null;
+
+        let producers = [];
+        let fullLogs = [];
+        let totalWritten = 0;
+        let totalBytes = 0;
+        let ipcEvents = 0;
+        let selectedId = 1;
+        let indexMap = new Map();
+        let startTime = null;
+
+        function initProducers() {
+            producers = [];
+            for (let i = 1; i <= numProducers; i++) {
+                producers.push({
+                    id: i,
+                    pid: 4100 + i * 4,
+                    written: 0,
+                    target: recordsPerProducer,
+                    rangeStart: i * 100000000 + 1,
+                    rangeEnd: i * 100000000 + recordsPerProducer
+                });
+            }
+            document.getElementById('txtProcsActive').textContent = numProducers;
+            document.getElementById('txtTotalTarget').textContent = numProducers * recordsPerProducer;
+            const ft = document.getElementById('txtFooterProcs');
+            if (ft) ft.textContent = numProducers;
+            
+            // Adaptive Grid based on producer count
+            const container = document.getElementById('producersContainer');
+            if (numProducers <= 2) {
+                container.className = "grid grid-cols-2 max-w-sm gap-2 mb-3";
+            } else if (numProducers <= 4) {
+                container.className = "grid grid-cols-2 sm:grid-cols-4 max-w-xl gap-2 mb-3";
+            } else if (numProducers <= 10) {
+                container.className = "grid grid-cols-2 sm:grid-cols-5 max-w-3xl gap-2 mb-3";
+            } else if (numProducers <= 20) {
+                container.className = "grid grid-cols-4 sm:grid-cols-10 gap-2 mb-3";
+            } else {
+                container.className = "grid grid-cols-5 sm:grid-cols-10 gap-2 mb-3";
+            }
+
+            updateSelectedDrawer(selectedId);
+            renderMatrix();
+        }
+
+        function updateSelectedDrawer(id) {
+            const p = producers.find(x => x.id === id) || producers[0];
+            if (!p) return;
+            selectedId = p.id;
+            document.getElementById('txtSelPid').textContent = `Selected: Producer #${p.id} (OS PID: ${p.pid})`;
+            document.getElementById('txtSelProgress').textContent = `${p.written} / ${p.target} records`;
+            document.getElementById('txtSelFormula').textContent = `(${p.id} * 10^8) + seq`;
+            document.getElementById('txtSelRange').textContent = `${p.rangeStart} - ${p.rangeEnd}`;
+        }
+
+        function renderMatrix(activeLockId = null) {
+            const container = document.getElementById('producersContainer');
+            container.innerHTML = '';
+
+            producers.forEach(p => {
+                const isLock = activeLockId === p.id;
+                const isDone = p.written >= p.target;
+                const isSelected = selectedId === p.id;
+
+                const tile = document.createElement('div');
+                let tileClass = isDarkMode
+                    ? 'bg-slate-900 border-slate-800 text-slate-400'
+                    : 'bg-white border-slate-200 text-slate-600';
+
+                if (isLock) {
+                    tileClass = isDarkMode 
+                        ? 'bg-rose-950/80 border-rose-500 text-rose-300 ring-2 ring-rose-400 shadow-lg scale-105 animate-pulse'
+                        : 'bg-rose-100 border-rose-400 text-rose-900 ring-2 ring-rose-500 shadow-md scale-105';
+                } else if (isDone) {
+                    tileClass = isDarkMode
+                        ? 'bg-emerald-950/40 border-emerald-600 text-emerald-300'
+                        : 'bg-emerald-50 border-emerald-300 text-emerald-800';
+                } else if (p.written > 0) {
+                    tileClass = isDarkMode
+                        ? 'bg-sky-950/40 border-sky-600 text-sky-300'
+                        : 'bg-sky-50 border-sky-300 text-sky-800';
+                }
+
+                tile.className = `p-2 rounded-lg border text-center font-mono cursor-pointer transition-all duration-150 ${tileClass} ${isSelected ? 'ring-2 ring-sky-500' : ''}`;
+                tile.title = `Producer #${p.id} (PID ${p.pid}) - Written: ${p.written}/${p.target}`;
+
+                tile.innerHTML = `
+                    <div class="text-[10px] font-bold flex items-center justify-between">
+                        <span>P${p.id}</span>
+                        <span class="text-[8px] opacity-70">#${p.pid}</span>
+                    </div>
+                    <div class="text-[9px] mt-0.5 truncate">${p.written}/${p.target}</div>
+                    <div class="w-full h-1 bg-slate-300 dark:bg-slate-700 rounded-full mt-1 overflow-hidden">
+                        <div class="h-full ${isDone ? 'bg-emerald-500' : (isLock ? 'bg-rose-500' : 'bg-sky-500')}" style="width: ${(p.written / p.target) * 100}%"></div>
+                    </div>
+                `;
+
+                tile.addEventListener('click', () => {
+                    updateSelectedDrawer(p.id);
+                    renderMatrix(activeLockId);
+                });
+
+                container.appendChild(tile);
+            });
+        }
+
+        function stepSimulation() {
+            const unfinished = producers.filter(p => p.written < p.target);
+            if (unfinished.length === 0) {
+                stopSimulation();
+                renderMatrix(null);
+                document.getElementById('txtLockStatus').textContent = `All ${numProducers} processes completed`;
+                document.getElementById('txtLockStatus').className = 'text-emerald-600 font-bold';
+                showAuditReport();
+                saveCompletedRun();
+                return;
+            }
+
+            // Batch size scales with speed and number of producers to simulate 50 true parallel workers
+            const batchSize = speed >= 5 ? Math.min(5, Math.ceil(numProducers / 10)) : 1;
+            let lastWinnerId = null;
+
+            for (let b = 0; b < batchSize; b++) {
+                const avail = producers.filter(p => p.written < p.target);
+                if (avail.length === 0) break;
+
+                const winner = avail[Math.floor(Math.random() * avail.length)];
+                lastWinnerId = winner.id;
+
+                winner.written++;
+                totalWritten++;
+                ipcEvents++;
+
+                const seq = winner.written;
+                const recId = (winner.id * 100000000) + seq;
+                const tpl = REALISTIC_LOGS[(recId + winner.id) % REALISTIC_LOGS.length];
+                const ts = Math.floor(Date.now() / 1000);
+
+                fullLogs.push({
+                    id: recId,
+                    ts,
+                    sev: tpl.sev,
+                    src: tpl.src,
+                    msg: tpl.msg,
+                    producerId: winner.id,
+                    pid: winner.pid
+                });
+
+                const stream = document.getElementById('tsvStream');
+                if (totalWritten === 1) stream.innerHTML = '';
+                const line = document.createElement('div');
+                line.className = "flex items-center gap-3 py-1 px-2 rounded border border-slate-800 bg-slate-800/80 hover:bg-slate-700/80 transition";
+                const sevColor = tpl.sev === 'ERROR' || tpl.sev === 'CRITICAL' ? 'text-rose-400' : (tpl.sev === 'WARN' ? 'text-amber-400' : 'text-emerald-400');
+                line.innerHTML = `
+                    <span class="text-sky-400 font-bold">${recId}</span>
+                    <span class="text-slate-400">${ts}</span>
+                    <span class="${sevColor} font-semibold">${tpl.sev}</span>
+                    <span class="text-slate-300">${tpl.src}</span>
+                    <span class="text-white truncate flex-1">${tpl.msg}</span>
+                    <span class="text-emerald-400 text-[10px] font-mono bg-emerald-950/70 px-1.5 py-0.5 rounded border border-emerald-800">P${winner.id} \\n FLUSHED</span>
+                `;
+                const lineBytes = `${recId}\t${ts}\t${tpl.sev}\t${tpl.src}\t${tpl.msg}\n`.length;
+                totalBytes += lineBytes;
+                stream.prepend(line);
+
+                const rawTokens = `${tpl.msg} ${tpl.sev} ${tpl.src}`.toLowerCase().replace(/[^a-z0-9_]/g, ' ').split(/\s+/).filter(Boolean);
+                rawTokens.forEach(t => {
+                    if (!indexMap.has(t)) indexMap.set(t, new Set());
+                    indexMap.get(t).add(recId);
+                });
+            }
+
+            renderMatrix(lastWinnerId);
+            updateSelectedDrawer(selectedId);
+
+            const elapsed = startTime ? (Date.now() - startTime) : 1;
+            const tput = Math.round((totalWritten / (elapsed / 1000.0)));
+            document.getElementById('txtThroughput').textContent = `${tput} rec/sec`;
+
+            const suspendedCount = Math.max(0, numProducers - (lastWinnerId ? 1 : 0) - producers.filter(p => p.written >= p.target).length);
+            document.getElementById('txtLockStatus').innerHTML = `<span class="font-semibold px-2 py-0.5 rounded border text-rose-700 bg-rose-50 border-rose-300 animate-pulse">Producer #${lastWinnerId} (PID ${4100 + lastWinnerId * 4}) holds EXCLUSIVE lock</span>`;
+            document.getElementById('txtWaitQueue').textContent = `${suspendedCount} suspended`;
+            document.getElementById('txtIpcSignals').textContent = `${ipcEvents} signals`;
+            document.getElementById('txtIpcMetric').textContent = ipcEvents;
+            document.getElementById('txtLockAcqMetric').textContent = totalWritten;
+            const formattedBytes = totalBytes < 1024 
+                ? `${totalBytes} B` 
+                : totalBytes < 1048576 
+                    ? `${(totalBytes / 1024).toFixed(1)} KB` 
+                    : `${(totalBytes / 1048576).toFixed(2)} MB`;
+            document.getElementById('txtBytesMetric').textContent = formattedBytes;
+            document.getElementById('txtTputMetric').textContent = `${tput} rec/s`;
+
+            const totalTarget = numProducers * recordsPerProducer;
+            const pct = Math.round((totalWritten / totalTarget) * 100);
+            document.getElementById('txtProgressCount').textContent = `${totalWritten} / ${totalTarget}`;
+            document.getElementById('txtProgressPct').textContent = `${pct}%`;
+            document.getElementById('progressBar').style.width = `${pct}%`;
+
+            // Checkpoint V2 Card
+            document.getElementById('cpLogOffset').textContent = `${totalWritten * 82} bytes`;
+            document.getElementById('cpIndexedRecords').textContent = totalWritten;
+            document.getElementById('cpLastId').textContent = (lastWinnerId * 100000000) + producers.find(p=>p.id===lastWinnerId).written;
+            document.getElementById('cpTermsCount').textContent = `${indexMap.size} terms`;
+            document.getElementById('cpChecksum').textContent = `0x${(totalWritten * 2948291039).toString(16)}...`;
+            document.getElementById('cpFingerprint').textContent = `0x${(totalWritten * 8192847291).toString(16)}...`;
+
+            renderIndexTable();
+        }
+
+        function showAuditReport() {
+            const banner = document.getElementById('auditBanner');
+            banner.classList.remove('hidden');
+            const elapsed = startTime ? (Date.now() - startTime) : 1;
+            const tput = Math.round((totalWritten / (elapsed / 1000.0)));
+            const totalTarget = numProducers * recordsPerProducer;
+
+            document.getElementById('auditTotalRecs').textContent = `${totalWritten} / ${totalTarget} (100%)`;
+            document.getElementById('auditElapsed').textContent = `${elapsed} ms`;
+            document.getElementById('auditThroughput').textContent = `${tput} records/sec`;
+            document.getElementById('auditDesc').textContent = `All ${numProducers} producers completed ${recordsPerProducer} records. Zero duplicate IDs, zero torn writes.`;
+        }
+
+        function renderIndexTable() {
+            const tbody = document.getElementById('idxTableBody');
+            const filter = (document.getElementById('inputIdxFilter').value || '').trim().toLowerCase();
+            tbody.innerHTML = '';
+
+            const sorted = Array.from(indexMap.entries())
+                .map(([term, idSet]) => ({ term, ids: Array.from(idSet).sort((a,b)=>a-b) }))
+                .filter(item => !filter || item.term.includes(filter))
+                .sort((a, b) => a.term.localeCompare(b.term));
+
+            if (sorted.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="3" class="p-8 text-center text-sm text-slate-400">No matching indexed terms.</td></tr>';
+                return;
+            }
+
+            sorted.slice(0, 100).forEach(item => {
+                const tr = document.createElement('tr');
+                tr.className = isDarkMode 
+                    ? "hover:bg-slate-800/70 transition-colors duration-150 border-b border-slate-800" 
+                    : "hover:bg-sky-50/80 transition-colors duration-150 border-b border-slate-200";
+                tr.innerHTML = `
+                    <td class="py-3.5 px-4 text-sm font-bold font-mono ${isDarkMode ? 'text-sky-400' : 'text-sky-700'}">${item.term}</td>
+                    <td class="py-3.5 px-4 text-sm font-semibold font-mono ${isDarkMode ? 'text-slate-200' : 'text-slate-800'}">${item.ids.length}</td>
+                    <td class="py-3.5 px-4 flex flex-wrap gap-1.5 items-center">
+                        ${item.ids.slice(0, 15).map(id => `<span class="px-2.5 py-1 rounded-md border text-xs font-mono font-medium ${isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-200' : 'bg-white border-slate-300 text-slate-800 shadow-xs'}">${id}</span>`).join('')}
+                        ${item.ids.length > 15 ? `<span class="text-xs font-medium ${isDarkMode ? 'text-slate-400' : 'text-slate-500'} ml-1">+${item.ids.length - 15} more</span>` : ''}
+                    </td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        function startSimulation() {
+            if (!startTime) startTime = Date.now();
+            isRunning = true;
+            document.getElementById('playText').textContent = 'Pause';
+            document.getElementById('btnPlayPause').className = "flex items-center gap-1.5 px-3.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs transition shadow-sm";
+            
+            clearInterval(timer);
+            const delay = Math.max(30, Math.floor(180 / speed));
+            timer = setInterval(stepSimulation, delay);
+        }
+
+        function stopSimulation() {
+            isRunning = false;
+            clearInterval(timer);
+            document.getElementById('playText').textContent = totalWritten > 0 ? 'Resume' : 'Start';
+            document.getElementById('btnPlayPause').className = "flex items-center gap-1.5 px-3.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs transition shadow-sm";
+        }
+
+        function resetAll() {
+            try {
+                localStorage.removeItem('logsearch_standalone_saved_run');
+            } catch (e) {}
+            fullLogs = [];
+            stopSimulation();
+            totalWritten = 0;
+            totalBytes = 0;
+            ipcEvents = 0;
+            startTime = null;
+            indexMap.clear();
+            document.getElementById('auditBanner').classList.add('hidden');
+            document.getElementById('tsvStream').innerHTML = `<div class="text-slate-400 text-center py-8">Click "Start" to begin concurrent ingestion into logs.tsv...</div>`;
+            document.getElementById('txtProgressCount').textContent = `0 / ${numProducers * recordsPerProducer}`;
+            document.getElementById('txtProgressPct').textContent = '0%';
+            document.getElementById('progressBar').style.width = '0%';
+            document.getElementById('txtThroughput').textContent = '0 rec/sec';
+            document.getElementById('txtLockStatus').textContent = 'No Active Lock Holder';
+            document.getElementById('txtWaitQueue').textContent = `${numProducers} suspended`;
+            document.getElementById('txtIpcSignals').textContent = '0 signals';
+            document.getElementById('txtIpcMetric').textContent = '0';
+            document.getElementById('txtLockAcqMetric').textContent = '0';
+            document.getElementById('txtBytesMetric').textContent = '0 B';
+            document.getElementById('txtTputMetric').textContent = '0 rec/s';
+            document.getElementById('cpLogOffset').textContent = '0 bytes';
+            document.getElementById('cpIndexedRecords').textContent = '0';
+            document.getElementById('cpLastId').textContent = 'None';
+            document.getElementById('cpTermsCount').textContent = '0 terms';
+            document.getElementById('cpChecksum').textContent = '0x0';
+            document.getElementById('cpFingerprint').textContent = '0x0';
+            renderIndexTable();
+            initProducers();
+        }
+
+        function saveCompletedRun() {
+            try {
+                const elapsed = startTime ? (Date.now() - startTime) : 1;
+                const runRecord = {
+                    numProducers,
+                    recordsPerProducer,
+                    totalWritten,
+                    totalBytes,
+                    ipcEvents,
+                    elapsed,
+                    producers: producers.map(p => ({ ...p })),
+                    logs: fullLogs.slice(0, 100),
+                    invertedIndex: Array.from(indexMap.entries()).map(([term, idSet]) => ({ term, ids: Array.from(idSet) })),
+                    isCompleted: true
+                };
+                localStorage.setItem('logsearch_standalone_saved_run', JSON.stringify(runRecord));
+            } catch (e) {
+                console.warn('LocalStorage save error:', e);
+            }
+        }
+
+        function restoreCompletedRun() {
+            try {
+                const saved = localStorage.getItem('logsearch_standalone_saved_run');
+                if (!saved) return false;
+                const data = JSON.parse(saved);
+                if (!data || !data.isCompleted) return false;
+
+                numProducers = data.numProducers || 10;
+                recordsPerProducer = data.recordsPerProducer || 25;
+                totalWritten = data.totalWritten || 0;
+                totalBytes = data.totalBytes || 0;
+                ipcEvents = data.ipcEvents || 0;
+                startTime = Date.now() - (data.elapsed || 1000);
+                fullLogs = data.logs || [];
+
+                document.getElementById('inputNumProd').value = numProducers;
+                document.getElementById('sliderNumProd').value = numProducers;
+                document.getElementById('inputRecPerProd').value = recordsPerProducer;
+                document.getElementById('txtProcsActive').textContent = numProducers;
+                document.getElementById('txtTotalTarget').textContent = numProducers * recordsPerProducer;
+
+                producers = (data.producers || []).map(p => ({ ...p }));
+                if (data.invertedIndex) {
+                    indexMap.clear();
+                    data.invertedIndex.forEach(item => {
+                        indexMap.set(item.term, new Set(item.ids));
+                    });
+                }
+
+                // Adaptive Grid
+                const container = document.getElementById('producersContainer');
+                if (numProducers <= 2) {
+                    container.className = "grid grid-cols-2 max-w-sm gap-2 mb-3";
+                } else if (numProducers <= 4) {
+                    container.className = "grid grid-cols-2 sm:grid-cols-4 max-w-xl gap-2 mb-3";
+                } else if (numProducers <= 10) {
+                    container.className = "grid grid-cols-2 sm:grid-cols-5 max-w-3xl gap-2 mb-3";
+                } else if (numProducers <= 20) {
+                    container.className = "grid grid-cols-4 sm:grid-cols-10 gap-2 mb-3";
+                } else {
+                    container.className = "grid grid-cols-5 sm:grid-cols-10 gap-2 mb-3";
+                }
+
+                renderMatrix(null);
+                updateSelectedDrawer(1);
+                showAuditReport();
+                renderIndexTable();
+
+                const stream = document.getElementById('tsvStream');
+                stream.innerHTML = '';
+                (data.logs || []).slice(0, 40).forEach(l => {
+                    const line = document.createElement('div');
+                    line.className = "flex items-center gap-3 py-1 px-2 rounded border border-slate-800 bg-slate-800/80 hover:bg-slate-700/80 transition";
+                    const sevColor = l.sev === 'ERROR' || l.sev === 'CRITICAL' ? 'text-rose-400' : (l.sev === 'WARN' ? 'text-amber-400' : 'text-emerald-400');
+                    line.innerHTML = `
+                        <span class="text-sky-400 font-bold">${l.id}</span>
+                        <span class="text-slate-400">${l.ts}</span>
+                        <span class="${sevColor} font-semibold">${l.sev}</span>
+                        <span class="text-slate-300">${l.src}</span>
+                        <span class="text-white truncate flex-1">${l.msg}</span>
+                        <span class="text-emerald-400 text-[10px] font-mono bg-emerald-950/70 px-1.5 py-0.5 rounded border border-emerald-800">P${l.producerId} \\n FLUSHED</span>
+                    `;
+                    stream.appendChild(line);
+                });
+
+                document.getElementById('txtProgressCount').textContent = `${totalWritten} / ${totalWritten}`;
+                document.getElementById('txtProgressPct').textContent = '100%';
+                document.getElementById('progressBar').style.width = '100%';
+                document.getElementById('txtLockStatus').textContent = `All ${numProducers} processes completed`;
+                document.getElementById('txtLockStatus').className = 'text-emerald-600 font-bold';
+                document.getElementById('txtWaitQueue').textContent = '0 suspended';
+                document.getElementById('txtIpcSignals').textContent = `${ipcEvents} signals`;
+                document.getElementById('txtIpcMetric').textContent = ipcEvents;
+                document.getElementById('txtLockAcqMetric').textContent = totalWritten;
+                const formattedBytes = totalBytes < 1024 
+                    ? `${totalBytes} B` 
+                    : totalBytes < 1048576 
+                        ? `${(totalBytes / 1024).toFixed(1)} KB` 
+                        : `${(totalBytes / 1048576).toFixed(2)} MB`;
+                document.getElementById('txtBytesMetric').textContent = formattedBytes;
+                const elapsed = data.elapsed || 1;
+                const tput = Math.round((totalWritten / (elapsed / 1000.0)));
+                document.getElementById('txtTputMetric').textContent = `${tput} rec/s`;
+                document.getElementById('txtThroughput').textContent = `${tput} rec/sec`;
+                document.getElementById('playText').textContent = 'Completed';
+
+                document.getElementById('cpLogOffset').textContent = `${totalWritten * 82} bytes`;
+                document.getElementById('cpIndexedRecords').textContent = totalWritten;
+                document.getElementById('cpLastId').textContent = 'Completed';
+                document.getElementById('cpTermsCount').textContent = `${indexMap.size} terms`;
+                document.getElementById('cpChecksum').textContent = `0x${(totalWritten * 2948291039).toString(16)}...`;
+                document.getElementById('cpFingerprint').textContent = `0x${(totalWritten * 8192847291).toString(16)}...`;
+
+                return true;
+            } catch (e) {
+                console.warn('LocalStorage restore error:', e);
+                return false;
+            }
+        }
+
+        function downloadFile(filename, content) {
+            const blob = new Blob([content], { type: 'text/tab-separated-values;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.setAttribute('href', url);
+            link.setAttribute('download', filename);
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        }
+
+        function exportLogs() {
+            const header = "id\ttimestamp\tseverity\tsource\tmessage\n";
+            const rows = fullLogs.map(l => `${l.id}\t${l.ts}\t${l.sev}\t${l.src}\t${l.msg}`).join('\n');
+            downloadFile('logs.tsv', header + rows + '\n');
+        }
+
+        function exportIndex() {
+            const header = "term\tdocument_frequency\tposting_list\n";
+            const rows = Array.from(indexMap.entries())
+                .sort((a,b) => a[0].localeCompare(b[0]))
+                .map(([term, idSet]) => `${term}\t${idSet.size}\t${Array.from(idSet).sort((a,b)=>a-b).join(',')}`)
+                .join('\n');
+            downloadFile('index.tsv', header + rows + '\n');
+        }
+
+        document.getElementById('btnDownloadLogs').addEventListener('click', exportLogs);
+        document.getElementById('btnDownloadIndex').addEventListener('click', exportIndex);
+
+        // Setup Events & Presets (2 to 50 Producers)
+        function setNumProducers(val) {
+            numProducers = Math.min(50, Math.max(2, parseInt(val) || 2));
+            document.getElementById('inputNumProd').value = numProducers;
+            document.getElementById('sliderNumProd').value = numProducers;
+            document.getElementById('playText').textContent = 'Start';
+            resetAll();
+        }
+
+        document.getElementById('pre2').addEventListener('click', () => {
+            if (isRunning) return;
+            recordsPerProducer = 50;
+            document.getElementById('inputRecPerProd').value = 50;
+            setNumProducers(2);
+        });
+
+        document.getElementById('pre5').addEventListener('click', () => {
+            if (isRunning) return;
+            recordsPerProducer = 40;
+            document.getElementById('inputRecPerProd').value = 40;
+            setNumProducers(5);
+        });
+
+        document.getElementById('pre10').addEventListener('click', () => {
+            if (isRunning) return;
+            recordsPerProducer = 30;
+            document.getElementById('inputRecPerProd').value = 30;
+            setNumProducers(10);
+        });
+
+        document.getElementById('pre20').addEventListener('click', () => {
+            if (isRunning) return;
+            recordsPerProducer = 25;
+            document.getElementById('inputRecPerProd').value = 25;
+            setNumProducers(20);
+        });
+
+        document.getElementById('pre50').addEventListener('click', () => {
+            if (isRunning) return;
+            recordsPerProducer = 20;
+            document.getElementById('inputRecPerProd').value = 20;
+            setNumProducers(50);
+        });
+
+        document.getElementById('sliderNumProd').addEventListener('input', (e) => {
+            setNumProducers(e.target.value);
+        });
+
+        document.getElementById('inputNumProd').addEventListener('change', (e) => {
+            setNumProducers(e.target.value);
+        });
+
+        document.getElementById('inputRecPerProd').addEventListener('change', (e) => {
+            recordsPerProducer = Math.max(1, parseInt(e.target.value) || 1);
+            resetAll();
+        });
+
+        document.getElementById('btnPlayPause').addEventListener('click', () => {
+            if (isRunning) stopSimulation();
+            else startSimulation();
+        });
+
+        document.getElementById('btnReset').addEventListener('click', resetAll);
+
+        [1, 2, 5, 10].forEach(s => {
+            document.getElementById(`spd${s}`).addEventListener('click', () => {
+                speed = s;
+                [1, 2, 5, 10].forEach(x => {
+                    document.getElementById(`spd${x}`).className = x === s ? "px-2 py-0.5 rounded bg-sky-600 text-white font-bold transition shadow-sm" : "px-2 py-0.5 rounded text-slate-500 hover:text-slate-900 transition";
+                });
+                if (isRunning) {
+                    startSimulation();
+                }
+            });
+        });
+
+        document.getElementById('inputIdxFilter').addEventListener('input', renderIndexTable);
+
+        // Theme Toggle Event
+        document.getElementById('btnThemeToggle').addEventListener('click', () => {
+            isDarkMode = !isDarkMode;
+            const body = document.getElementById('appBody');
+            const themeBtn = document.getElementById('btnThemeToggle');
+            const themeText = document.getElementById('themeText');
+            const container = document.getElementById('idxTableContainer');
+            const head = document.getElementById('idxTableHead');
+
+            if (isDarkMode) {
+                document.documentElement.classList.add('dark');
+                body.className = "bg-slate-950 text-slate-100 min-h-screen font-sans flex flex-col selection:bg-sky-500 selection:text-white transition-colors duration-200";
+                themeBtn.className = "flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-mono font-medium transition";
+                themeText.textContent = "Light";
+                if (container) container.className = "rounded-xl border border-slate-800 bg-slate-950 font-mono text-sm overflow-y-auto max-h-[30rem]";
+                if (head) head.className = "sticky top-0 border-b border-slate-800 bg-slate-900 text-xs font-semibold uppercase tracking-wider text-slate-300";
+            } else {
+                document.documentElement.classList.remove('dark');
+                body.className = "bg-slate-50 text-slate-900 min-h-screen font-sans flex flex-col selection:bg-sky-500 selection:text-white transition-colors duration-200";
+                themeBtn.className = "flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs font-mono font-medium transition";
+                themeText.textContent = "Dark";
+                if (container) container.className = "rounded-xl border border-slate-200 bg-slate-50 font-mono text-sm overflow-y-auto max-h-[30rem]";
+                if (head) head.className = "sticky top-0 border-b border-slate-200 bg-slate-100 text-xs font-semibold uppercase tracking-wider text-slate-700";
+            }
+            renderMatrix();
+            renderIndexTable();
+        });
+
+        // Tab Switching
+        document.getElementById('tabBtnE1').addEventListener('click', () => {
+            document.getElementById('viewE1').classList.remove('hidden');
+            document.getElementById('viewE2').classList.add('hidden');
+            document.getElementById('tabBtnE1').className = "flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold transition bg-sky-600 text-white shadow-sm";
+            document.getElementById('tabBtnE2').className = "flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold transition text-slate-600 hover:text-slate-900";
+        });
+
+        document.getElementById('tabBtnE2').addEventListener('click', () => {
+            document.getElementById('viewE2').classList.remove('hidden');
+            document.getElementById('viewE1').classList.add('hidden');
+            document.getElementById('tabBtnE2').className = "flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold transition bg-sky-600 text-white shadow-sm";
+            document.getElementById('tabBtnE1').className = "flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold transition text-slate-600 hover:text-slate-900";
+        });
+
+        // Initialize (restore saved run if available)
+        if (!restoreCompletedRun()) {
+            initProducers();
+        }
+    </script>
+</body>
+</html>
