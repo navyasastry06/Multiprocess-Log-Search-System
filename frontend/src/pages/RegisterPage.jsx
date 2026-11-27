@@ -12,92 +12,87 @@ export default function RegisterPage({ onNavigate }) {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 font-sans flex flex-col justify-center items-center p-6 selection:bg-sky-500 selection:text-white">
-      {/* Background glow */}
-      <div className="absolute top-1/3 right-1/3 w-80 h-80 bg-indigo-600/10 rounded-full blur-3xl pointer-events-none" />
-
-      <div className="w-full max-w-md relative z-10 flex flex-col gap-6">
+    <div className="min-h-screen bg-[#FAF9F6] text-[#262624] font-sans antialiased flex flex-col justify-center items-center p-6 selection:bg-[#262624] selection:text-[#FAF9F6]">
+      <div className="w-full max-w-md flex flex-col gap-6">
         <button
           onClick={() => onNavigate("landing")}
-          className="self-start flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-white transition"
+          className="self-start flex items-center gap-1.5 text-xs font-medium text-[#706D67] hover:text-[#262624] transition-colors"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
           <span>Back to Overview</span>
         </button>
 
-        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-8 shadow-2xl backdrop-blur flex flex-col gap-6">
+        <div className="bg-[#FFFFFF] border border-[#E5E0D8] rounded-2xl p-8 sm:p-10 shadow-sm flex flex-col gap-6">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 to-indigo-600 p-0.5 flex items-center justify-center shadow-lg shadow-sky-500/20">
-              <div className="w-full h-full bg-slate-950 rounded-[10px] flex items-center justify-center font-mono font-bold text-sky-400 text-sm">
-                LS
-              </div>
+            <div className="w-9 h-9 rounded-lg bg-[#262624] text-white flex items-center justify-center font-mono font-bold text-xs tracking-wider">
+              LS
             </div>
             <div>
-              <h2 className="text-lg font-bold text-white">Create Developer Account</h2>
-              <p className="text-xs text-slate-400">LogScope System Simulator</p>
+              <h2 className="text-base font-semibold text-[#262624] tracking-tight">Create Account</h2>
+              <p className="text-xs text-[#706D67]">LogScope System Simulator</p>
             </div>
           </div>
 
           <form onSubmit={handleRegister} className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-mono font-medium text-slate-300">Full Name</label>
+              <label className="text-xs font-medium text-[#262624]">Full name</label>
               <div className="relative">
-                <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                <User className="w-4 h-4 text-[#887B70] absolute left-3.5 top-3" />
                 <input
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Navya Sastry"
+                  placeholder="System Operator"
                   required
-                  className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition shadow-inner font-mono"
+                  className="w-full bg-[#FAF9F6] border border-[#E5E0D8] rounded-xl pl-10 pr-4 py-2.5 text-xs text-[#262624] placeholder-[#706D67]/60 focus:outline-none focus:border-[#262624] transition-colors font-mono"
                 />
               </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-mono font-medium text-slate-300">Email Address</label>
+              <label className="text-xs font-medium text-[#262624]">Email address</label>
               <div className="relative">
-                <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                <Mail className="w-4 h-4 text-[#887B70] absolute left-3.5 top-3" />
                 <input
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="developer@logsearch.internal"
+                  placeholder="operator@logsearch.internal"
                   required
-                  className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition shadow-inner font-mono"
+                  className="w-full bg-[#FAF9F6] border border-[#E5E0D8] rounded-xl pl-10 pr-4 py-2.5 text-xs text-[#262624] placeholder-[#706D67]/60 focus:outline-none focus:border-[#262624] transition-colors font-mono"
                 />
               </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-mono font-medium text-slate-300">Password</label>
+              <label className="text-xs font-medium text-[#262624]">Password</label>
               <div className="relative">
-                <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                <Lock className="w-4 h-4 text-[#887B70] absolute left-3.5 top-3" />
                 <input
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
                   required
-                  className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition shadow-inner font-mono"
+                  className="w-full bg-[#FAF9F6] border border-[#E5E0D8] rounded-xl pl-10 pr-4 py-2.5 text-xs text-[#262624] placeholder-[#706D67]/60 focus:outline-none focus:border-[#262624] transition-colors font-mono"
                 />
               </div>
             </div>
 
             <button
               type="submit"
-              className="mt-2 w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shadow-lg shadow-sky-600/30 transition border border-sky-400/30"
+              className="mt-2 w-full flex items-center justify-center gap-2 py-2.5 rounded-full bg-[#262624] hover:bg-[#3D3A36] text-[#FAF9F6] font-medium text-xs shadow-sm transition-all"
             >
               <span>Register & Launch Simulator</span>
-              <ArrowRight className="w-4 h-4" />
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </form>
 
-          <div className="pt-4 border-t border-slate-800 text-center text-xs text-slate-400">
+          <div className="pt-4 border-t border-[#E5E0D8] text-center text-xs text-[#706D67]">
             <span>Already have an account? </span>
             <button
               onClick={() => onNavigate("login")}
-              className="text-sky-400 hover:text-sky-300 font-semibold"
+              className="text-[#262624] font-semibold hover:underline"
             >
               Sign in
             </button>

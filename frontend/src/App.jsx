@@ -1092,7 +1092,7 @@ export default function App() {
 
       {/* Footer */}
       <footer className={`border-t ${theme.headerBg} px-6 py-2.5 text-xs ${theme.subText} font-mono flex items-center justify-between`}>
-        <div>Multiprocess-Log-Search-System • Authors: Navya (E1), Vaishnavi (E2), Anish (E3), Gaurav (E4/E5)</div>
+        <div>Multiprocess-Log-Search-System • High-Throughput Ingestion &amp; Inverted Indexing</div>
         <div className="flex items-center gap-3">
           <span className="flex items-center gap-1 text-emerald-600">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
