@@ -2,8 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Play, Pause, RotateCcw, ShieldCheck, Database, Search,
   Cpu, BookOpen, Layers, CheckCircle2, Lock, Unlock, HardDrive, Radio, Terminal,
-  Sun, Moon, Award, Activity, AlertCircle
+  Sun, Moon, Award, Activity, AlertCircle, ArrowLeft
 } from 'lucide-react';
+import LandingPage from './pages/LandingPage';
+import LoginPage from './pages/LoginPage';
+import RegisterPage from './pages/RegisterPage';
+import E3SearchPreview from './components/E3SearchPreview';
 
 const REALISTIC_LOG_TEMPLATES = [
   { sev: 'ERROR', src: 'kernel/disk', msg: 'disk controller timeout failure on channel 0' },
@@ -17,7 +21,31 @@ const REALISTIC_LOG_TEMPLATES = [
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('E1'); // 'E1' | 'E2'
+  const getInitialRoute = () => {
+    const hash = window.location.hash.replace('#', '').toLowerCase();
+    if (hash === 'simulator' || hash === 'dashboard' || hash === 'app') return 'simulator';
+    if (hash === 'login') return 'login';
+    if (hash === 'register') return 'register';
+    return 'landing';
+  };
+
+  const [currentRoute, setCurrentRoute] = useState(getInitialRoute);
+
+  const handleNavigate = (route) => {
+    setCurrentRoute(route);
+    window.location.hash = route === 'landing' ? '' : route;
+    window.scrollTo(0, 0);
+  };
+
+  useEffect(() => {
+    const handleHashChange = () => {
+      setCurrentRoute(getInitialRoute());
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  const [activeTab, setActiveTab] = useState('E1'); // 'E1' | 'E2' | 'E3'
   const [isDarkMode, setIsDarkMode] = useState(false); // Default to clean Light Theme
 
   // Input Controls — Supports 2 to 50 concurrent producers!
@@ -344,12 +372,34 @@ export default function App() {
     pillBg: isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-200' : 'bg-white border-slate-300 text-slate-800 shadow-xs',
   };
 
+  if (currentRoute === 'landing') {
+    return <LandingPage onNavigate={handleNavigate} />;
+  }
+  if (currentRoute === 'login') {
+    return <LoginPage onNavigate={handleNavigate} />;
+  }
+  if (currentRoute === 'register') {
+    return <RegisterPage onNavigate={handleNavigate} />;
+  }
+
   return (
     <div className={`min-h-screen ${theme.pageBg} flex flex-col font-sans transition-colors duration-200 selection:bg-sky-500 selection:text-white`}>
 
       {/* Top Header */}
       <header className={`border-b ${theme.headerBg} backdrop-blur sticky top-0 z-50 px-6 py-2.5 flex items-center justify-between shadow-sm`}>
         <div className="flex items-center gap-3">
+          <button
+            onClick={() => handleNavigate('landing')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold ${
+              isDarkMode 
+                ? 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700' 
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            } transition shadow-sm`}
+            title="Return to Landing Page"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Overview</span>
+          </button>
           <div className="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center text-white font-mono font-bold text-sm shadow-sm">
             LS
           </div>
@@ -382,6 +432,15 @@ export default function App() {
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>E2 Index</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('E3')}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${activeTab === 'E3' ? 'bg-sky-600 text-white shadow-sm' : isDarkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
+                }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>E3 Search</span>
             </button>
           </div>
 
@@ -1036,6 +1095,12 @@ export default function App() {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {activeTab === 'E3' && (
+          <div className="w-full">
+            <E3SearchPreview logs={logs} invertedIndex={invertedIndex} />
           </div>
         )}
 

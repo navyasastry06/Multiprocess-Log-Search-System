@@ -1,102 +1,73 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import React, { useState } from "react";
+import "../landing.css";
 
-function LoginPage() {
+export default function LoginPage({ onNavigate }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [message, setMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const submissionTimer = useRef(null);
-
-  useEffect(() => () => window.clearTimeout(submissionTimer.current), []);
-
-  const magnetizeSubmit = (event) => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const x = (event.clientX - bounds.left - bounds.width / 2) * 0.1;
-    const y = (event.clientY - bounds.top - bounds.height / 2) * 0.1;
-    event.currentTarget.style.setProperty("--magnet-x", `${x}px`);
-    event.currentTarget.style.setProperty("--magnet-y", `${y}px`);
-  };
-
-  const releaseSubmit = (event) => {
-    event.currentTarget.style.setProperty("--magnet-x", "0px");
-    event.currentTarget.style.setProperty("--magnet-y", "0px");
-  };
 
   const handleLogin = (e) => {
     e.preventDefault();
-
-    if (!email || !password) {
-      setMessage("Please enter both email and password.");
-      return;
-    }
-
     setIsSubmitting(true);
-    setMessage("");
-    submissionTimer.current = window.setTimeout(() => {
+    setTimeout(() => {
       setIsSubmitting(false);
-      setMessage(
-        "Demo only — authentication is not connected, so no sign-in was performed.",
-      );
-    }, 450);
+      onNavigate("simulator");
+    }, 400);
   };
 
   return (
     <div className="login-page">
       <div className="login-left">
-        <Link to="/" className="logo">
-          <span className="logo-icon">L</span>
+        <div className="logo" onClick={() => onNavigate("landing")} style={{ cursor: "pointer" }}>
+          <span className="logo-icon">LS</span>
           LogScope
-        </Link>
+        </div>
 
         <div className="login-intro">
           <span className="section-tag">LOG SEARCH PLATFORM</span>
-
           <h1>
             Your logs.
             <br />
-            <span>Your insights.</span>
+            <span>Simulate real backend concurrency.</span>
           </h1>
 
           <p>
-            Access your log search workspace and explore information
-            through fast, indexed log retrieval.
+            Access the full multi-process engine visualizer showing Win32 file locking,
+            durable disk flushing, IPC event pulses, and inverted indexing.
           </p>
 
           <div className="login-benefits">
             <div>
               <span>✓</span>
-              Concurrent log processing
+              2 to 50 concurrent producer processes
             </div>
             <div>
               <span>✓</span>
-              Persistent inverted indexing
+              Win32 LockFileEx exclusive lock queue
             </div>
             <div>
               <span>✓</span>
-              Efficient log retrieval
+              Persistent inverted index & Checkpoint V2
             </div>
           </div>
         </div>
 
         <div className="login-left-footer">
-          Multiprocess Search Engine with Persistent Index
+          Multiprocess Search Engine with Persistent Index — Team 01
         </div>
       </div>
 
       <div className="login-right">
         <div className="login-card">
-          <Link to="/" className="back-link">
+          <button onClick={() => onNavigate("landing")} className="back-link" style={{ background: "none", border: "none", cursor: "pointer" }}>
             ← Back to Home
-          </Link>
+          </button>
 
           <div className="login-heading">
-            <div className="login-symbol">L</div>
+            <div className="login-symbol">LS</div>
             <h2>Welcome Back</h2>
-            <p>Sign in to continue to LogScope.</p>
+            <p>Sign in to enter the LogScope System Simulator.</p>
           </div>
 
           <form onSubmit={handleLogin}>
@@ -105,7 +76,7 @@ function LoginPage() {
               <input
                 id="email"
                 type="email"
-                placeholder="Enter your email"
+                placeholder="developer@logsearch.internal"
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -116,9 +87,6 @@ function LoginPage() {
             <div className="form-group">
               <div className="password-label">
                 <label htmlFor="password">Password</label>
-                <a href="mailto:support@example.com?subject=Password%20help">
-                  Forgot password?
-                </a>
               </div>
 
               <div className="password-input">
@@ -135,7 +103,6 @@ function LoginPage() {
                 <button
                   type="button"
                   className="show-password"
-                  aria-label={showPassword ? "Hide password" : "Show password"}
                   onClick={() => setShowPassword(!showPassword)}
                 >
                   {showPassword ? "Hide" : "Show"}
@@ -143,33 +110,42 @@ function LoginPage() {
               </div>
             </div>
 
-            <label className="remember-me">
-              <input type="checkbox" />
-              <span>Remember me</span>
-            </label>
-
             <button
               type="submit"
               className={`login-submit${isSubmitting ? " is-loading" : ""}`}
               disabled={isSubmitting}
-              onPointerMove={magnetizeSubmit}
-              onPointerLeave={releaseSubmit}
             >
-              {isSubmitting && <span className="button-spinner" aria-hidden="true"></span>}
-              {isSubmitting ? "Checking demo…" : "Sign In"}
-              {!isSubmitting && <span aria-hidden="true">→</span>}
+              {isSubmitting ? "Entering Simulator…" : "Sign In & Launch Simulator →"}
             </button>
 
-            {message && (
-              <p className="login-message" role="status" aria-live="polite">
-                {message}
-              </p>
-            )}
+            <button
+              type="button"
+              onClick={() => onNavigate("simulator")}
+              style={{
+                width: "100%",
+                marginTop: "12px",
+                padding: "12px",
+                borderRadius: "10px",
+                background: "#0284c7",
+                color: "white",
+                border: "none",
+                fontWeight: "700",
+                cursor: "pointer"
+              }}
+            >
+              ⚡ Instant Access (Demo Mode) →
+            </button>
           </form>
 
           <div className="login-bottom">
             <span>
-              New to LogScope? <Link to="/register">Create an account</Link>
+              New to LogScope?{" "}
+              <button
+                onClick={() => onNavigate("register")}
+                style={{ background: "none", border: "none", color: "#795438", fontWeight: "700", cursor: "pointer" }}
+              >
+                Create an account
+              </button>
             </span>
           </div>
         </div>
@@ -177,5 +153,3 @@ function LoginPage() {
     </div>
   );
 }
-
-export default LoginPage;

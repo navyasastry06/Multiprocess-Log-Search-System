@@ -7,31 +7,43 @@ export default function Navbar({
   isAutoPlay, 
   setIsAutoPlay, 
   onNextStep, 
-  onReset 
+  onReset,
+  onGoHome 
 }) {
   return (
     <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur sticky top-0 z-50 px-6 py-3.5 flex items-center justify-between shadow-2xl">
-      <div className="flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 via-indigo-600 to-emerald-400 p-0.5 flex items-center justify-center shadow-lg shadow-sky-500/20">
-          <div className="w-full h-full bg-slate-950 rounded-[10px] flex items-center justify-center">
-            <span className="text-sky-400 font-mono font-bold text-lg">E1/2</span>
+      <div className="flex items-center gap-4">
+        {onGoHome && (
+          <button
+            onClick={onGoHome}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 font-medium text-xs transition shadow-sm"
+            title="Return to Project Overview"
+          >
+            <span>← Overview</span>
+          </button>
+        )}
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 via-indigo-600 to-emerald-400 p-0.5 flex items-center justify-center shadow-lg shadow-sky-500/20">
+            <div className="w-full h-full bg-slate-950 rounded-[10px] flex items-center justify-center">
+              <span className="text-sky-400 font-mono font-bold text-lg">LS</span>
+            </div>
           </div>
-        </div>
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-base font-bold tracking-tight text-white flex items-center gap-2">
-              Multiprocess Log Search System
-            </h1>
-            <span className="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/30">
-              React 18 Dashboard
-            </span>
-            <span className="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
-              Team 01 — Dr. Sujata C
-            </span>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-base font-bold tracking-tight text-white flex items-center gap-2">
+                Multiprocess Log Search System
+              </h1>
+              <span className="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/30">
+                Live Simulator
+              </span>
+              <span className="px-2 py-0.5 text-xs font-mono font-semibold rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+                Team 01 — Dr. Sujata C
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Win32 LockFileEx • Durable FlushFileBuffers • IPC SetEvent • Checkpoint V2
+            </p>
           </div>
-          <p className="text-xs text-slate-400">
-            Pictorial OS Concurrency • Persistent Inverted Index • Checkpoint V2
-          </p>
         </div>
       </div>
 

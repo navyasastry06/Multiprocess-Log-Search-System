@@ -1,8 +1,0 @@
-{
-  "scripts": {
-    "dev": "npm --prefix logscope-ui run dev --"
-  },
-  "dependencies": {
-    "react-router-dom": "^7.18.5"
-  }
-}
