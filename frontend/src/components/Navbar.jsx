@@ -78,21 +78,6 @@ export default function Navbar({
             DSA
           </span>
         </button>
-
-        <button
-          onClick={() => setActiveTab('E3')}
-          className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold transition ${
-            activeTab === 'E3'
-              ? 'bg-sky-500 text-white shadow-md shadow-sky-500/30'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>E3: Query Retrieval</span>
-          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-700 text-slate-300">
-            Search
-          </span>
-        </button>
       </div>
 
       {/* Simulator Controls */}

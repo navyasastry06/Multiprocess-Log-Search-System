@@ -7,7 +7,6 @@ import {
 import LandingPage from './pages/LandingPage';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
-import E3SearchPreview from './components/E3SearchPreview';
 
 const REALISTIC_LOG_TEMPLATES = [
   { sev: 'ERROR', src: 'kernel/disk', msg: 'disk controller timeout failure on channel 0' },
@@ -432,15 +431,6 @@ export default function App() {
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>E2 Index</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('E3')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-md font-medium transition ${activeTab === 'E3' ? 'bg-sky-600 text-white shadow-sm' : isDarkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                }`}
-            >
-              <Search className="w-3.5 h-3.5" />
-              <span>E3 Search</span>
             </button>
           </div>
 
@@ -1095,12 +1085,6 @@ export default function App() {
                 </div>
               </div>
             </div>
-          </div>
-        )}
-
-        {activeTab === 'E3' && (
-          <div className="w-full">
-            <E3SearchPreview logs={logs} invertedIndex={invertedIndex} />
           </div>
         )}
 
