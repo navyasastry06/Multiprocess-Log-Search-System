@@ -5,6 +5,7 @@ import {
   HelpCircle, ChevronDown, Check, Play, Server, Layers,
   Terminal, Activity, Sparkles, RefreshCw, Lock
 } from "lucide-react";
+import heroImg from "../assets/img.png";
 
 const SYSTEM_PIPELINE = [
   {
@@ -127,41 +128,62 @@ export default function LandingPage({ onNavigate }) {
 
       {/* Hero Teaser Section */}
       <section id="vision" className="max-w-6xl mx-auto px-6 pt-16 pb-20 md:pt-24 md:pb-28">
-        <div className="max-w-3xl">
-          {/* Subtle badge */}
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F2EFE7] border border-[#E5E0D8] text-[11px] font-medium text-[#706D67] mb-6">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#887B70]"></span>
-            <span>Architectural Teaser — Multiprocess C++ Log Analytics System</span>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+          {/* Left Column: Editorial System Illustration */}
+          <div className="lg:col-span-5 order-2 lg:order-1">
+            <div className="rounded-2xl border border-[#E5E0D8] bg-[#FFFFFF] p-3 sm:p-4 shadow-sm overflow-hidden group">
+              <img
+                src={heroImg}
+                alt="Multiprocess Log Search System Engineering"
+                className="w-full h-auto object-contain rounded-xl transition-transform duration-300 group-hover:scale-[1.01]"
+              />
+              <div className="pt-3 px-1 flex items-center justify-between text-[11px] text-[#706D67] font-mono border-t border-[#E5E0D8] mt-3">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[#887B70]"></span>
+                  <span>Systems Architecture</span>
+                </span>
+                <span>C++17 • Win32</span>
+              </div>
+            </div>
           </div>
 
-          {/* Large confident headline */}
-          <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-[54px] font-semibold text-[#262624] tracking-tight leading-[1.12] mb-6">
-            The high-throughput log search architecture for mission-critical systems.
-          </h1>
+          {/* Right Column: Hero Headline & Vision Copy */}
+          <div className="lg:col-span-7 order-1 lg:order-2">
+            {/* Subtle badge */}
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F2EFE7] border border-[#E5E0D8] text-[11px] font-medium text-[#706D67] mb-6">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#887B70]"></span>
+              <span>Architectural Teaser — Multiprocess C++ Log Analytics System</span>
+            </div>
 
-          {/* Subtitle */}
-          <p className="text-base sm:text-lg text-[#706D67] leading-relaxed mb-8 max-w-2xl">
-            Modern distributed services produce thousands of concurrent telemetry events every second.
-            LogScope explores a complete five-engine ecosystem designed to ingest, index, query, serve,
-            and recover telemetry across parallel OS processes with mathematical consistency and zero torn records.
-          </p>
+            {/* Large confident headline */}
+            <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-[48px] font-semibold text-[#262624] tracking-tight leading-[1.14] mb-6">
+              The high-throughput log search architecture for mission-critical systems.
+            </h1>
 
-          {/* CTA Actions */}
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              onClick={() => onNavigate("simulator")}
-              className="rounded-full bg-[#262624] hover:bg-[#3D3A36] text-[#FAF9F6] text-xs sm:text-sm font-medium px-6 py-3 transition-all flex items-center gap-2 shadow-sm"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Launch Live Simulator</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-            <a
-              href="#why-it-matters"
-              className="rounded-full bg-[#FFFFFF] hover:bg-[#F2EFE7] border border-[#E5E0D8] text-[#262624] text-xs sm:text-sm font-medium px-5 py-3 transition-all"
-            >
-              Why this project matters ↓
-            </a>
+            {/* Subtitle */}
+            <p className="text-base sm:text-lg text-[#706D67] leading-relaxed mb-8">
+              Modern distributed services produce thousands of concurrent telemetry events every second.
+              LogScope explores a complete five-engine ecosystem designed to ingest, index, query, serve,
+              and recover telemetry across parallel OS processes with mathematical consistency and zero torn records.
+            </p>
+
+            {/* CTA Actions */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => onNavigate("simulator")}
+                className="rounded-full bg-[#262624] hover:bg-[#3D3A36] text-[#FAF9F6] text-xs sm:text-sm font-medium px-6 py-3 transition-all flex items-center gap-2 shadow-sm"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Launch Live Simulator</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              <a
+                href="#why-it-matters"
+                className="rounded-full bg-[#FFFFFF] hover:bg-[#F2EFE7] border border-[#E5E0D8] text-[#262624] text-xs sm:text-sm font-medium px-5 py-3 transition-all"
+              >
+                Why this project matters ↓
+              </a>
+            </div>
           </div>
         </div>
 
