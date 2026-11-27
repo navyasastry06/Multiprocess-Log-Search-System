@@ -1,10 +1,9 @@
 import React, { useState } from "react";
-import "../landing.css";
+import { ArrowLeft, Lock, Mail, ArrowRight, ShieldCheck } from "lucide-react";
 
 export default function LoginPage({ onNavigate }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleLogin = (e) => {
@@ -17,136 +16,89 @@ export default function LoginPage({ onNavigate }) {
   };
 
   return (
-    <div className="login-page">
-      <div className="login-left">
-        <div className="logo" onClick={() => onNavigate("landing")} style={{ cursor: "pointer" }}>
-          <span className="logo-icon">LS</span>
-          LogScope
-        </div>
+    <div className="min-h-screen bg-slate-950 text-slate-100 font-sans flex flex-col justify-center items-center p-6 selection:bg-sky-500 selection:text-white">
+      {/* Background glow */}
+      <div className="absolute top-1/3 left-1/3 w-80 h-80 bg-sky-600/10 rounded-full blur-3xl pointer-events-none" />
 
-        <div className="login-intro">
-          <span className="section-tag">LOG SEARCH PLATFORM</span>
-          <h1>
-            Your logs.
-            <br />
-            <span>Simulate real backend concurrency.</span>
-          </h1>
+      <div className="w-full max-w-md relative z-10 flex flex-col gap-6">
+        <button
+          onClick={() => onNavigate("landing")}
+          className="self-start flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-white transition"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Back to Overview</span>
+        </button>
 
-          <p>
-            Access the full multi-process engine visualizer showing Win32 file locking,
-            durable disk flushing, IPC event pulses, and inverted indexing.
-          </p>
-
-          <div className="login-benefits">
-            <div>
-              <span>✓</span>
-              2 to 50 concurrent producer processes
-            </div>
-            <div>
-              <span>✓</span>
-              Win32 LockFileEx exclusive lock queue
-            </div>
-            <div>
-              <span>✓</span>
-              Persistent inverted index & Checkpoint V2
-            </div>
-          </div>
-        </div>
-
-        <div className="login-left-footer">
-          Multiprocess Search Engine with Persistent Index — Team 01
-        </div>
-      </div>
-
-      <div className="login-right">
-        <div className="login-card">
-          <button onClick={() => onNavigate("landing")} className="back-link" style={{ background: "none", border: "none", cursor: "pointer" }}>
-            ← Back to Home
-          </button>
-
-          <div className="login-heading">
-            <div className="login-symbol">LS</div>
-            <h2>Welcome Back</h2>
-            <p>Sign in to enter the LogScope System Simulator.</p>
-          </div>
-
-          <form onSubmit={handleLogin}>
-            <div className="form-group">
-              <label htmlFor="email">Email Address</label>
-              <input
-                id="email"
-                type="email"
-                placeholder="developer@logsearch.internal"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="form-group">
-              <div className="password-label">
-                <label htmlFor="password">Password</label>
+        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-8 shadow-2xl backdrop-blur flex flex-col gap-6">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 to-indigo-600 p-0.5 flex items-center justify-center shadow-lg shadow-sky-500/20">
+              <div className="w-full h-full bg-slate-950 rounded-[10px] flex items-center justify-center font-mono font-bold text-sky-400 text-sm">
+                LS
               </div>
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-white">Welcome to LogScope</h2>
+              <p className="text-xs text-slate-400">Team 01 Multiprocess Search System</p>
+            </div>
+          </div>
 
-              <div className="password-input">
+          <form onSubmit={handleLogin} className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-mono font-medium text-slate-300">Email Address</label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
                 <input
-                  id="password"
-                  type={showPassword ? "text" : "password"}
-                  placeholder="Enter your password"
-                  autoComplete="current-password"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="developer@logsearch.internal"
+                  required
+                  className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition shadow-inner font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-mono font-medium text-slate-300">Password</label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                <input
+                  type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••••"
                   required
+                  className="w-full bg-slate-950 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition shadow-inner font-mono"
                 />
-
-                <button
-                  type="button"
-                  className="show-password"
-                  onClick={() => setShowPassword(!showPassword)}
-                >
-                  {showPassword ? "Hide" : "Show"}
-                </button>
               </div>
             </div>
 
             <button
               type="submit"
-              className={`login-submit${isSubmitting ? " is-loading" : ""}`}
               disabled={isSubmitting}
+              className="mt-2 w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shadow-lg shadow-sky-600/30 transition border border-sky-400/30"
             >
-              {isSubmitting ? "Entering Simulator…" : "Sign In & Launch Simulator →"}
+              <span>{isSubmitting ? "Authenticating…" : "Sign In & Open Dashboard"}</span>
+              <ArrowRight className="w-4 h-4" />
             </button>
 
             <button
               type="button"
               onClick={() => onNavigate("simulator")}
-              style={{
-                width: "100%",
-                marginTop: "12px",
-                padding: "12px",
-                borderRadius: "10px",
-                background: "#0284c7",
-                color: "white",
-                border: "none",
-                fontWeight: "700",
-                cursor: "pointer"
-              }}
+              className="w-full py-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-300 hover:text-white font-semibold text-xs border border-slate-700 transition"
             >
               ⚡ Instant Access (Demo Mode) →
             </button>
           </form>
 
-          <div className="login-bottom">
-            <span>
-              New to LogScope?{" "}
-              <button
-                onClick={() => onNavigate("register")}
-                style={{ background: "none", border: "none", color: "#795438", fontWeight: "700", cursor: "pointer" }}
-              >
-                Create an account
-              </button>
-            </span>
+          <div className="pt-4 border-t border-slate-800 text-center text-xs text-slate-400">
+            <span>Don't have an account? </span>
+            <button
+              onClick={() => onNavigate("register")}
+              className="text-sky-400 hover:text-sky-300 font-semibold"
+            >
+              Register here
+            </button>
           </div>
         </div>
       </div>
