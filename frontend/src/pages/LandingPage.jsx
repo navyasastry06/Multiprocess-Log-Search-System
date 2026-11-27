@@ -1,19 +1,89 @@
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
+import { motion, AnimatePresence } from "framer-motion";
 import {
-  Cpu, Database, ShieldCheck, ArrowRight, Activity, CheckCircle2,
-  Lock, HardDrive, Terminal, Play, FileText, Check, Layers
+  Cpu, Database, Search, Globe, ShieldCheck, ArrowRight,
+  HelpCircle, ChevronDown, Check, Play, Server, Layers,
+  Terminal, Activity, Sparkles, RefreshCw, Lock
 } from "lucide-react";
 
-export default function LandingPage({ onNavigate }) {
-  const [activeProducerCount, setActiveProducerCount] = useState(10);
-  const [simulatedOffset, setSimulatedOffset] = useState(14820);
+const SYSTEM_PIPELINE = [
+  {
+    step: "01",
+    id: "E1",
+    name: "Concurrent Ingestion & OS Persistence",
+    domain: "Operating Systems & Kernel Locking",
+    desc: "Coordinates 2 to 50 independent OS processes writing simultaneously to an append-only TSV stream. Enforces Win32 LockFileEx mutual exclusion, deterministic non-overlapping partition arithmetic, and hardware FlushFileBuffers persistence.",
+    badge: "Active in Simulator",
+    color: "#262624"
+  },
+  {
+    step: "02",
+    id: "E2",
+    name: "Persistent Inverted Indexing",
+    domain: "Data Structures & Lexical Indexing",
+    desc: "Incrementally tokenizes incoming log streams into sorted posting lists. Maintains Checkpoint V2 state with binary 64-bit FNV-1a checksums and atomic MoveFileExA file replacement to eliminate index corruption.",
+    badge: "Active in Simulator",
+    color: "#887B70"
+  },
+  {
+    step: "03",
+    id: "E3",
+    name: "Indexed Query Retrieval",
+    domain: "DBMS & Filter Processing",
+    desc: "Resolves candidate record IDs in logarithmic time through inverted index intersection. Evaluates secondary multi-attribute filters across normalized severity classes (ERROR, WARN, INFO) and UTC timestamp ranges.",
+    badge: "System Vision",
+    color: "#706D67"
+  },
+  {
+    step: "04",
+    id: "E4",
+    name: "Network Query Service",
+    domain: "Computer Networks & REST API",
+    desc: "Exposes high-concurrency HTTP API query endpoints on port 8080. Validates incoming query parameters, dispatches retrieval requests to the query engine, and streams serialized JSON response payloads.",
+    badge: "System Vision",
+    color: "#706D67"
+  },
+  {
+    step: "05",
+    id: "E5",
+    name: "Fault Recovery & Consistency",
+    domain: "Systems Reliability & Self-Healing",
+    desc: "Monitors file integrity, detects truncated or torn lines from abrupt power loss, safely rewinds streams to the last valid newline boundary, and reconciles storage against persistent PostgreSQL records.",
+    badge: "System Vision",
+    color: "#706D67"
+  }
+];
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setSimulatedOffset((prev) => prev + 128);
-    }, 2400);
-    return () => clearInterval(timer);
-  }, []);
+const WHY_IT_MATTERS_QUESTIONS = [
+  {
+    id: "q1",
+    question: "Why can't standard file appends handle concurrent logging processes?",
+    highlight: "Operating System Race Conditions & Torn Writes",
+    answer: "When multiple OS processes write to the same log file without kernel synchronization, write buffers interleave unpredictably. This creates 'torn records'—corrupted, partial lines that break downstream analytics. LogScope coordinates OS-level exclusive byte-range locks (Win32 LockFileEx) alongside deterministic PID partition formulas ((producer_id * 10^8) + seq). This mathematically guarantees zero collisions and zero torn lines even under 50 simultaneous writers."
+  },
+  {
+    id: "q2",
+    question: "Why not just index all logs directly inside a traditional SQL database?",
+    highlight: "Indexing Bottlenecks & Dual-Copy Bloat",
+    answer: "Relational databases introduce heavy write overhead, transaction locking, and storage amplification when handling thousands of continuous telemetry writes per second. LogScope adopts a hybrid architecture: PostgreSQL stores the structured relational source of truth, while an independent C++ inverted index maintains term-to-record postings in a dedicated file format with Checkpoint V2 metadata, delivering sub-millisecond keyword retrieval with zero database lock contention."
+  },
+  {
+    id: "q3",
+    question: "What happens when an unexpected system crash or power outage occurs?",
+    highlight: "Durable Disk Flushing & Atomic Recovery",
+    answer: "Most logging systems buffer writes in operating system page cache, risking silent data loss during power cuts. LogScope enforces mandatory FlushFileBuffers calls before releasing any lock. Furthermore, the E5 recovery engine inspects tail offsets, detects incomplete terminal records, cleanly truncates corrupted byte fragments to the last valid newline, and atomically restores index consistency using 2-phase replacement."
+  },
+  {
+    id: "q4",
+    question: "How does the complete 5-engine pipeline work end-to-end?",
+    highlight: "Modular Pipeline Architecture",
+    answer: "The architecture functions as a unified pipeline: E1 ingests telemetry across parallel producers into data/logs.tsv; E2 tail-reads the stream and updates lexical posting lists; E3 resolves complex multi-term queries with severity and date range filtering; E4 delivers JSON results to client applications over HTTP; and E5 guards continuous data consistency."
+  }
+];
+
+export default function LandingPage({ onNavigate }) {
+  const [openQuestion, setOpenQuestion] = useState("q1");
+  const [activeEngineTab, setActiveEngineTab] = useState(0);
 
   return (
     <div className="min-h-screen bg-[#FAF9F6] text-[#262624] font-sans antialiased selection:bg-[#262624] selection:text-[#FAF9F6]">
@@ -26,14 +96,15 @@ export default function LandingPage({ onNavigate }) {
             </div>
             <div className="flex items-baseline gap-2">
               <span className="font-semibold text-sm tracking-tight text-[#262624]">LogScope</span>
-              <span className="text-[11px] text-[#706D67] font-normal hidden sm:inline">Engine Architecture</span>
+              <span className="text-[11px] text-[#706D67] font-normal hidden sm:inline">Systems Architecture</span>
             </div>
           </div>
 
           <nav className="hidden md:flex items-center gap-8 text-xs font-medium text-[#706D67]">
-            <a href="#overview" className="hover:text-[#262624] transition-colors">Overview</a>
-            <a href="#architecture" className="hover:text-[#262624] transition-colors">Core Engines</a>
-            <a href="#specifications" className="hover:text-[#262624] transition-colors">Specifications</a>
+            <a href="#vision" className="hover:text-[#262624] transition-colors">Vision</a>
+            <a href="#why-it-matters" className="hover:text-[#262624] transition-colors">Why It Matters</a>
+            <a href="#pipeline" className="hover:text-[#262624] transition-colors">5-Engine Pipeline</a>
+            <a href="#specifications" className="hover:text-[#262624] transition-colors">Guarantees</a>
           </nav>
 
           <div className="flex items-center gap-3">
@@ -54,24 +125,25 @@ export default function LandingPage({ onNavigate }) {
         </div>
       </header>
 
-      {/* Hero Section */}
-      <section id="overview" className="max-w-6xl mx-auto px-6 pt-16 pb-20 md:pt-24 md:pb-28">
+      {/* Hero Teaser Section */}
+      <section id="vision" className="max-w-6xl mx-auto px-6 pt-16 pb-20 md:pt-24 md:pb-28">
         <div className="max-w-3xl">
           {/* Subtle badge */}
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#F2EFE7] border border-[#E5E0D8] text-[11px] font-medium text-[#706D67] mb-6">
             <span className="w-1.5 h-1.5 rounded-full bg-[#887B70]"></span>
-            <span>Multiprocess C++17 System Architecture</span>
+            <span>Architectural Teaser — Multiprocess C++ Log Analytics System</span>
           </div>
 
           {/* Large confident headline */}
           <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-[54px] font-semibold text-[#262624] tracking-tight leading-[1.12] mb-6">
-            High-throughput log ingestion and persistent indexing.
+            The high-throughput log search architecture for mission-critical systems.
           </h1>
 
-          {/* Clear, readable subtitle */}
+          {/* Subtitle */}
           <p className="text-base sm:text-lg text-[#706D67] leading-relaxed mb-8 max-w-2xl">
-            A systems engine designed for concurrent append operations across 2 to 50 independent OS processes,
-            Win32 mutual exclusion locking, and durable inverted indexing with crash recovery.
+            Modern distributed services produce thousands of concurrent telemetry events every second.
+            LogScope explores a complete five-engine ecosystem designed to ingest, index, query, serve,
+            and recover telemetry across parallel OS processes with mathematical consistency and zero torn records.
           </p>
 
           {/* CTA Actions */}
@@ -80,278 +152,299 @@ export default function LandingPage({ onNavigate }) {
               onClick={() => onNavigate("simulator")}
               className="rounded-full bg-[#262624] hover:bg-[#3D3A36] text-[#FAF9F6] text-xs sm:text-sm font-medium px-6 py-3 transition-all flex items-center gap-2 shadow-sm"
             >
-              <span>Launch interactive simulator</span>
+              <Play className="w-4 h-4 fill-current" />
+              <span>Launch Live Simulator</span>
               <ArrowRight className="w-4 h-4" />
             </button>
             <a
-              href="#architecture"
+              href="#why-it-matters"
               className="rounded-full bg-[#FFFFFF] hover:bg-[#F2EFE7] border border-[#E5E0D8] text-[#262624] text-xs sm:text-sm font-medium px-5 py-3 transition-all"
             >
-              Explore architecture
+              Why this project matters ↓
             </a>
           </div>
         </div>
 
-        {/* Hero Visual Card: Stepped, clean editorial backplate */}
+        {/* Hero Visual Teaser: Stepped Editorial Card */}
         <div className="mt-14 rounded-2xl border border-[#E5E0D8] bg-[#FFFFFF] p-6 md:p-8 shadow-sm">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-            {/* Left: Architectural summary */}
+            {/* Left: Overall Vision Statement */}
             <div className="lg:col-span-5 flex flex-col gap-5">
               <div className="flex items-center gap-2 text-xs font-semibold text-[#887B70] uppercase tracking-wider">
                 <Activity className="w-4 h-4 text-[#887B70]" />
-                <span>OS Kernel Concurrency</span>
+                <span>The Core Engineering Problem</span>
               </div>
               <h3 className="text-xl font-semibold text-[#262624] tracking-tight">
-                Verified zero torn writes under 50 parallel producers
+                How do you log from 50 processes simultaneously without corrupting data or losing speed?
               </h3>
               <p className="text-xs sm:text-sm text-[#706D67] leading-relaxed">
-                Using Win32 <code className="text-[#262624] bg-[#F2EFE7] px-1.5 py-0.5 rounded font-mono text-xs">LockFileEx</code> exclusive byte-range locks and
-                mandatory <code className="text-[#262624] bg-[#F2EFE7] px-1.5 py-0.5 rounded font-mono text-xs">FlushFileBuffers</code> calls, each producer writes to the shared log stream with zero data interleaving.
+                Traditional logging solutions either rely on monolithic databases that slow down continuous ingestion,
+                or use naive file appends that suffer from race conditions, torn writes, and dirty-page cache loss during OS crashes.
               </p>
 
               <div className="pt-2 flex flex-col gap-2.5 border-t border-[#E5E0D8] text-xs text-[#706D67]">
                 <div className="flex items-center justify-between">
-                  <span>Target log file</span>
-                  <span className="font-mono text-[#262624]">data/logs.tsv</span>
+                  <span>Architecture</span>
+                  <span className="font-medium text-[#262624]">Hybrid Relational + Inverted File Index</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Lock handoff mode</span>
-                  <span className="text-[#262624] font-medium">OS Mutex Wait Queue</span>
+                  <span>Input Corpus</span>
+                  <span className="font-medium text-[#262624]">30,000 Records Across 15 Datasets</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Persistence guarantee</span>
-                  <span className="text-[#262624] font-medium">Synchronous fsync commit</span>
+                  <span>Concurrency Guarantee</span>
+                  <span className="font-medium text-[#262624]">Zero Interleaved Writes • Win32 Locking</span>
                 </div>
               </div>
             </div>
 
-            {/* Right: Clean terminal snapshot */}
-            <div className="lg:col-span-7 bg-[#F2EFE7] rounded-xl border border-[#E5E0D8] p-5 font-mono text-xs text-[#262624] shadow-inner">
-              <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#E5E0D8] text-[11px] text-[#706D67]">
+            {/* Right: Architectural Teaser Diagram */}
+            <div className="lg:col-span-7 bg-[#F2EFE7] rounded-xl border border-[#E5E0D8] p-6 font-mono text-xs text-[#262624]">
+              <div className="flex items-center justify-between pb-3 mb-4 border-b border-[#E5E0D8] text-[11px] text-[#706D67]">
                 <div className="flex items-center gap-2">
                   <span className="w-2.5 h-2.5 rounded-full bg-[#887B70]/40"></span>
                   <span className="w-2.5 h-2.5 rounded-full bg-[#887B70]/40"></span>
                   <span className="w-2.5 h-2.5 rounded-full bg-[#887B70]/40"></span>
-                  <span className="ml-1 text-[#262624]">backend/src/e1_ingestion.cpp</span>
+                  <span className="ml-1 text-[#262624] font-sans font-semibold">End-to-End System Pipeline</span>
                 </div>
-                <span className="text-[10px] bg-[#FFFFFF] px-2 py-0.5 rounded border border-[#E5E0D8]">C++17 Win32</span>
+                <span className="text-[10px] bg-[#FFFFFF] px-2 py-0.5 rounded border border-[#E5E0D8]">5 Engines</span>
               </div>
 
-              <div className="space-y-1.5 text-[11px] leading-relaxed">
-                <p className="text-[#706D67]">// Win32 atomic append & synchronous hardware flush</p>
-                <p><span className="text-[#887B70]">OVERLAPPED</span> ov = &#123;0&#125;;</p>
-                <p><span className="text-[#262624] font-semibold">LockFileEx</span>(hLog, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov);</p>
-                <p><span className="text-[#262624] font-semibold">SetFilePointerEx</span>(hLog, liZero, NULL, FILE_END);</p>
-                <p><span className="text-[#262624] font-semibold">WriteFile</span>(hLog, row.data(), row.size(), &bytesWritten, NULL);</p>
-                <p><span className="text-[#262624] font-semibold">FlushFileBuffers</span>(hLog); <span className="text-[#706D67]">// guarantees zero cache loss</span></p>
-                <p><span className="text-[#262624] font-semibold">UnlockFileEx</span>(hLog, 0, MAXDWORD, MAXDWORD, &ov);</p>
-                <p><span className="text-[#262624] font-semibold">SetEvent</span>(hIpcEvent); <span className="text-[#706D67]">// notify index pipeline</span></p>
-              </div>
+              {/* Visual Flow Steps */}
+              <div className="space-y-3 font-sans">
+                <div className="flex items-center justify-between p-2.5 rounded-lg bg-white border border-[#E5E0D8] text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono font-bold text-[#887B70]">E1</span>
+                    <span className="font-semibold text-[#262624]">Concurrent Ingestion</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#706D67]">2–50 Producers → logs.tsv</span>
+                </div>
 
-              <div className="mt-4 pt-3 border-t border-[#E5E0D8] flex items-center justify-between text-[11px] text-[#706D67]">
-                <span>Kernel offset: <strong className="text-[#262624] font-mono">{simulatedOffset.toLocaleString()} bytes</strong></span>
-                <span className="text-emerald-700 font-medium">✓ 0 torn writes</span>
+                <div className="flex justify-center text-[#887B70] text-xs">↓ IPC Named Event</div>
+
+                <div className="flex items-center justify-between p-2.5 rounded-lg bg-white border border-[#E5E0D8] text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono font-bold text-[#887B70]">E2</span>
+                    <span className="font-semibold text-[#262624]">Inverted Indexing</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#706D67]">Checkpoint V2 + Postings</span>
+                </div>
+
+                <div className="flex justify-center text-[#887B70] text-xs">↓ Candidate IDs</div>
+
+                <div className="flex items-center justify-between p-2.5 rounded-lg bg-white border border-[#E5E0D8] text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono font-bold text-[#887B70]">E3 & E4</span>
+                    <span className="font-semibold text-[#262624]">Query Filter & HTTP API</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#706D67]">REST Client Response :8080</span>
+                </div>
+
+                <div className="flex justify-center text-[#887B70] text-xs">↕ Integrity Self-Healing</div>
+
+                <div className="flex items-center justify-between p-2.5 rounded-lg bg-[#FAF9F6] border border-[#D8D3CA] text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono font-bold text-[#887B70]">E5</span>
+                    <span className="font-semibold text-[#262624]">Crash Recovery & Consistency</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#706D67]">PostgreSQL Reconcile</span>
+                </div>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Core Architectural Pillars */}
-      <section id="architecture" className="bg-[#F2EFE7] py-20 border-y border-[#E5E0D8]">
+      {/* Interactive Q&A Narrative: Why This Project Matters */}
+      <section id="why-it-matters" className="bg-[#F2EFE7] py-20 border-y border-[#E5E0D8]">
         <div className="max-w-6xl mx-auto px-6">
-          <div className="max-w-2xl mb-14">
+          <div className="max-w-2xl mb-12">
             <span className="text-xs font-semibold text-[#887B70] uppercase tracking-wider block mb-2">
-              Architecture & Engines
+              Systems Questions & Engineering Answers
             </span>
             <h2 className="text-2xl sm:text-3xl md:text-4xl font-semibold text-[#262624] tracking-tight leading-tight mb-4">
-              Two foundational engines engineered for concurrency.
+              Why does this project matter?
             </h2>
             <p className="text-sm sm:text-base text-[#706D67] leading-relaxed">
-              Designed to eliminate race conditions at the operating system layer while maintaining high-speed persistent indexing for downstream retrieval.
+              Explore the critical operating systems, algorithmic, and data consistency challenges that drove this system's architecture.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-            {/* Engine 1: Concurrent Log Ingestion */}
-            <div className="rounded-2xl bg-[#FFFFFF] border border-[#E5E0D8] p-8 flex flex-col justify-between shadow-sm">
-              <div>
-                <div className="flex items-center justify-between mb-6">
-                  <div className="w-10 h-10 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8] flex items-center justify-center text-[#262624]">
-                    <Cpu className="w-5 h-5" />
-                  </div>
-                  <span className="text-[11px] font-mono font-medium px-2.5 py-1 rounded-full bg-[#FAF9F6] border border-[#E5E0D8] text-[#706D67]">
-                    Engine 01
-                  </span>
+          {/* Stepped Interactive Accordion */}
+          <div className="space-y-4">
+            {WHY_IT_MATTERS_QUESTIONS.map((item) => {
+              const isOpen = openQuestion === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-2xl bg-[#FFFFFF] border border-[#E5E0D8] overflow-hidden shadow-xs transition-colors"
+                >
+                  <button
+                    onClick={() => setOpenQuestion(isOpen ? null : item.id)}
+                    className="w-full p-6 text-left flex items-start justify-between gap-4 hover:bg-[#FAF9F6] transition-colors"
+                  >
+                    <div className="flex items-start gap-4">
+                      <div className="w-8 h-8 rounded-full bg-[#F2EFE7] border border-[#E5E0D8] flex items-center justify-center shrink-0 mt-0.5">
+                        <HelpCircle className="w-4 h-4 text-[#887B70]" />
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-mono text-[#887B70] uppercase tracking-wider block mb-1">
+                          {item.highlight}
+                        </span>
+                        <h3 className="text-base sm:text-lg font-semibold text-[#262624] tracking-tight">
+                          {item.question}
+                        </h3>
+                      </div>
+                    </div>
+                    <div className={`w-8 h-8 rounded-full border border-[#E5E0D8] flex items-center justify-center shrink-0 transition-transform duration-200 ${isOpen ? 'rotate-180 bg-[#F2EFE7]' : 'bg-white'}`}>
+                      <ChevronDown className="w-4 h-4 text-[#706D67]" />
+                    </div>
+                  </button>
+
+                  <AnimatePresence>
+                    {isOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
+                        className="px-6 pb-6 pt-2 border-t border-[#E5E0D8]"
+                      >
+                        <p className="text-xs sm:text-sm text-[#706D67] leading-relaxed pl-12">
+                          {item.answer}
+                        </p>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
-
-                <h3 className="text-xl font-semibold text-[#262624] tracking-tight mb-2">
-                  Concurrent Ingestion & Concurrency
-                </h3>
-                <p className="text-xs font-medium text-[#887B70] mb-4">
-                  Operating Systems & Win32 Synchronization
-                </p>
-                <p className="text-xs sm:text-sm text-[#706D67] leading-relaxed mb-6">
-                  Manages 2 to 50 concurrent OS processes writing into a single append-only TSV file. Coordinates mutual exclusion using Win32 file locks to guarantee clean sequential records.
-                </p>
-
-                <ul className="space-y-2.5 text-xs text-[#262624] mb-8 border-t border-[#E5E0D8] pt-5">
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Exclusive Win32 <code className="font-mono bg-[#F2EFE7] px-1 py-0.5 rounded text-[11px]">LockFileEx</code> serialization</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Deterministic non-overlapping ID partition formula</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span><code className="font-mono bg-[#F2EFE7] px-1 py-0.5 rounded text-[11px]">FlushFileBuffers</code> durability against system power cut</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Named Event IPC notifications for downstream readers</span>
-                  </li>
-                </ul>
-              </div>
-
-              <div className="pt-4 border-t border-[#E5E0D8] flex items-center justify-between text-xs">
-                <span className="text-[#706D67]">Implementation</span>
-                <span className="font-mono text-[#262624] font-medium">backend/src/e1_ingestion.cpp</span>
-              </div>
-            </div>
-
-            {/* Engine 2: Persistent Inverted Index */}
-            <div className="rounded-2xl bg-[#FFFFFF] border border-[#E5E0D8] p-8 flex flex-col justify-between shadow-sm">
-              <div>
-                <div className="flex items-center justify-between mb-6">
-                  <div className="w-10 h-10 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8] flex items-center justify-center text-[#262624]">
-                    <Database className="w-5 h-5" />
-                  </div>
-                  <span className="text-[11px] font-mono font-medium px-2.5 py-1 rounded-full bg-[#FAF9F6] border border-[#E5E0D8] text-[#706D67]">
-                    Engine 02
-                  </span>
-                </div>
-
-                <h3 className="text-xl font-semibold text-[#262624] tracking-tight mb-2">
-                  Persistent Inverted Indexing
-                </h3>
-                <p className="text-xs font-medium text-[#887B70] mb-4">
-                  Data Structures & Checkpoint Recovery
-                </p>
-                <p className="text-xs sm:text-sm text-[#706D67] leading-relaxed mb-6">
-                  Tokenizes ingested log lines into normalized terms, constructing sorted posting lists with offset positions. Uses atomic checkpointing to persist index state across crashes.
-                </p>
-
-                <ul className="space-y-2.5 text-xs text-[#262624] mb-8 border-t border-[#E5E0D8] pt-5">
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Inverted term dictionary mapping to record identifiers</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Checkpoint V2 metadata with last-processed log offset</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Atomic replacement via <code className="font-mono bg-[#F2EFE7] px-1 py-0.5 rounded text-[11px]">MoveFileExA</code></span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 text-[#887B70] shrink-0 mt-0.5" />
-                    <span>Crash-resilient recovery replay from last verified checkpoint</span>
-                  </li>
-                </ul>
-              </div>
-
-              <div className="pt-4 border-t border-[#E5E0D8] flex items-center justify-between text-xs">
-                <span className="text-[#706D67]">Implementation</span>
-                <span className="font-mono text-[#262624] font-medium">backend/src/e2_indexer.cpp</span>
-              </div>
-            </div>
+              );
+            })}
           </div>
         </div>
       </section>
 
-      {/* Structured Specifications Grid */}
-      <section id="specifications" className="max-w-6xl mx-auto px-6 py-20">
+      {/* The Complete 5-Engine Pipeline Teaser */}
+      <section id="pipeline" className="max-w-6xl mx-auto px-6 py-20">
         <div className="max-w-2xl mb-12">
           <span className="text-xs font-semibold text-[#887B70] uppercase tracking-wider block mb-2">
-            System Guarantees
+            The Complete Vision
           </span>
           <h2 className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight leading-tight mb-3">
-            Deterministic performance metrics.
+            Five engines designed as a unified system.
           </h2>
           <p className="text-sm text-[#706D67] leading-relaxed">
-            Engineered and validated through unit tests and stress runs with zero corrupted records.
+            From the operating system kernel to network query retrieval, each engine is decoupled to handle its domain with maximum efficiency.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-          <div className="rounded-xl bg-[#FFFFFF] border border-[#E5E0D8] p-6 shadow-sm">
-            <span className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight block mb-1">
-              50
-            </span>
-            <span className="text-xs font-medium text-[#887B70] block mb-2">Concurrent OS Processes</span>
-            <p className="text-xs text-[#706D67] leading-relaxed">
-              Tested simultaneously with non-colliding partition formulas: <code className="font-mono text-[10px] bg-[#F2EFE7] px-1 rounded">(P × 10⁸) + seq</code>.
-            </p>
-          </div>
+        {/* 5-Engine Structured Interactive Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {SYSTEM_PIPELINE.map((eng) => (
+            <div
+              key={eng.id}
+              className="rounded-2xl bg-[#FFFFFF] border border-[#E5E0D8] p-6 shadow-sm flex flex-col justify-between"
+            >
+              <div>
+                <div className="flex items-center justify-between mb-4">
+                  <span className="w-8 h-8 rounded-lg bg-[#F2EFE7] border border-[#E5E0D8] flex items-center justify-center font-mono font-bold text-xs text-[#262624]">
+                    {eng.id}
+                  </span>
+                  <span className={`text-[10px] font-mono font-medium px-2.5 py-0.5 rounded-full border ${
+                    eng.badge.includes('Active')
+                      ? 'bg-[#262624] text-white border-[#262624]'
+                      : 'bg-[#F2EFE7] text-[#706D67] border-[#E5E0D8]'
+                  }`}>
+                    {eng.badge}
+                  </span>
+                </div>
 
-          <div className="rounded-xl bg-[#FFFFFF] border border-[#E5E0D8] p-6 shadow-sm">
-            <span className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight block mb-1">
-              0
-            </span>
-            <span className="text-xs font-medium text-[#887B70] block mb-2">Torn Writes</span>
-            <p className="text-xs text-[#706D67] leading-relaxed">
-              Exclusive OS file-range locking ensures complete records are written atomically.
-            </p>
-          </div>
+                <h3 className="text-base font-semibold text-[#262624] tracking-tight mb-1">
+                  {eng.name}
+                </h3>
+                <p className="text-[11px] font-medium text-[#887B70] mb-3">
+                  {eng.domain}
+                </p>
+                <p className="text-xs text-[#706D67] leading-relaxed">
+                  {eng.desc}
+                </p>
+              </div>
 
-          <div className="rounded-xl bg-[#FFFFFF] border border-[#E5E0D8] p-6 shadow-sm">
-            <span className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight block mb-1">
-              100%
-            </span>
-            <span className="text-xs font-medium text-[#887B70] block mb-2">Hardware Durability</span>
-            <p className="text-xs text-[#706D67] leading-relaxed">
-              Every append commits through <code className="font-mono text-[10px] bg-[#F2EFE7] px-1 rounded">FlushFileBuffers</code> before the lock is released.
-            </p>
-          </div>
+              <div className="pt-4 mt-5 border-t border-[#E5E0D8] flex items-center justify-between text-[11px] text-[#706D67] font-mono">
+                <span>Stage {eng.step}</span>
+                <span className="text-[#262624]">logsearch::{eng.id.toLowerCase()}</span>
+              </div>
+            </div>
+          ))}
 
-          <div className="rounded-xl bg-[#FFFFFF] border border-[#E5E0D8] p-6 shadow-sm">
-            <span className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight block mb-1">
-              O(1)
-            </span>
-            <span className="text-xs font-medium text-[#887B70] block mb-2">Append Latency</span>
-            <p className="text-xs text-[#706D67] leading-relaxed">
-              Direct seek to end of file with <code className="font-mono text-[10px] bg-[#F2EFE7] px-1 rounded">FILE_END</code> pointer repositioning.
-            </p>
+          {/* Visual Simulator Callout Card */}
+          <div className="rounded-2xl bg-[#F2EFE7] border border-[#D8D3CA] p-6 shadow-sm flex flex-col justify-between">
+            <div>
+              <div className="w-8 h-8 rounded-lg bg-[#262624] text-white flex items-center justify-center mb-4">
+                <Play className="w-4 h-4 fill-current" />
+              </div>
+              <h3 className="text-base font-semibold text-[#262624] tracking-tight mb-2">
+                Simulate Concurrency Live
+              </h3>
+              <p className="text-xs text-[#706D67] leading-relaxed">
+                Experience the concurrent kernel ingestion pipeline, lock handoff queue, and inverted indexing live in your browser.
+              </p>
+            </div>
+
+            <button
+              onClick={() => onNavigate("simulator")}
+              className="mt-6 rounded-full bg-[#262624] hover:bg-[#3D3A36] text-white text-xs font-medium py-2.5 px-4 transition-all flex items-center justify-center gap-2 shadow-xs"
+            >
+              <span>Open Simulator</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       </section>
 
-      {/* Simulator Feature Card & Callout */}
-      <section className="max-w-6xl mx-auto px-6 pb-24">
-        <div className="rounded-2xl bg-[#F2EFE7] border border-[#E5E0D8] p-8 md:p-12 flex flex-col md:flex-row items-start md:items-center justify-between gap-8">
-          <div className="max-w-xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FFFFFF] border border-[#E5E0D8] text-[11px] font-medium text-[#706D67] mb-4">
-              <span>Interactive Simulator</span>
-            </div>
-            <h3 className="text-2xl sm:text-3xl font-semibold text-[#262624] tracking-tight mb-3">
-              Observe kernel locking and indexing in real time.
-            </h3>
-            <p className="text-sm text-[#706D67] leading-relaxed">
-              Step through lock acquisition, monitor parallel producer threads, inspect the real-time TSV append stream, and query inverted index postings directly from the dashboard.
-            </p>
+      {/* Specifications & Guarantees */}
+      <section id="specifications" className="max-w-6xl mx-auto px-6 pb-20">
+        <div className="rounded-2xl bg-[#FFFFFF] border border-[#E5E0D8] p-8 md:p-10 shadow-sm">
+          <div className="max-w-2xl mb-8">
+            <span className="text-xs font-semibold text-[#887B70] uppercase tracking-wider block mb-2">
+              Verified Properties
+            </span>
+            <h2 className="text-2xl font-semibold text-[#262624] tracking-tight">
+              Deterministic architectural guarantees.
+            </h2>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto">
-            <button
-              onClick={() => onNavigate("simulator")}
-              className="w-full sm:w-auto rounded-full bg-[#262624] hover:bg-[#3D3A36] text-[#FAF9F6] text-xs sm:text-sm font-medium px-6 py-3 transition-all flex items-center justify-center gap-2 shadow-sm"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Launch Simulator</span>
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div className="p-4 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8]">
+              <span className="text-2xl font-semibold text-[#262624] block mb-1">50 Writers</span>
+              <span className="text-xs font-medium text-[#887B70] block mb-1.5">OS Concurrency</span>
+              <p className="text-xs text-[#706D67] leading-relaxed">
+                Tested up to 50 concurrent processes writing into a single append file simultaneously.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8]">
+              <span className="text-2xl font-semibold text-[#262624] block mb-1">0 Torn Lines</span>
+              <span className="text-xs font-medium text-[#887B70] block mb-1.5">Zero Data Interleaving</span>
+              <p className="text-xs text-[#706D67] leading-relaxed">
+                Every log line is guaranteed complete and atomic via Win32 LockFileEx exclusive locks.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8]">
+              <span className="text-2xl font-semibold text-[#262624] block mb-1">30,000 Records</span>
+              <span className="text-xs font-medium text-[#887B70] block mb-1.5">15 Datasets</span>
+              <p className="text-xs text-[#706D67] leading-relaxed">
+                Real telemetry from Apache, Linux kernel, HDFS, Android, OpenStack, and HPC clusters.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#F2EFE7] border border-[#E5E0D8]">
+              <span className="text-2xl font-semibold text-[#262624] block mb-1">O(log |Σ|)</span>
+              <span className="text-xs font-medium text-[#887B70] block mb-1.5">Sub-ms Search</span>
+              <p className="text-xs text-[#706D67] leading-relaxed">
+                Lexicographically sorted posting lists permit binary search over candidate record IDs.
+              </p>
+            </div>
           </div>
         </div>
       </section>
@@ -362,7 +455,7 @@ export default function LandingPage({ onNavigate }) {
           <div className="flex items-center gap-2">
             <span className="font-semibold text-[#262624]">LogScope</span>
             <span>—</span>
-            <span>Multiprocess C++ Log Search Architecture</span>
+            <span>Multiprocess C++ Log Analytics System</span>
           </div>
 
           <div className="flex items-center gap-6">
@@ -372,7 +465,7 @@ export default function LandingPage({ onNavigate }) {
             <button onClick={() => onNavigate("login")} className="hover:text-[#262624] transition-colors">
               Sign In
             </button>
-            <a href="#overview" className="hover:text-[#262624] transition-colors">
+            <a href="#vision" className="hover:text-[#262624] transition-colors">
               Back to Top ↑
             </a>
           </div>
