@@ -432,16 +432,16 @@ static void test_e2_comprehensive() {
         TEST_CHECK(ok && cp.valid && cp.indexed_records == 3);
 
         Query q1; q1.term = "disk";
-        auto res1 = search_logs(log, idx, q1, err);
+        auto res1 = search_logs_tsv(log, idx, q1, err);
         TEST_CHECK(res1.size() == 2);
         TEST_CHECK((res1[0].id == 101 && res1[1].id == 103) || (res1[0].id == 103 && res1[1].id == 101));
 
         Query q2; q2.term = "failure";
-        auto res2 = search_logs(log, idx, q2, err);
+        auto res2 = search_logs_tsv(log, idx, q2, err);
         TEST_CHECK(res2.size() == 2);
 
         Query q3; q3.term = "dropped";
-        auto res3 = search_logs(log, idx, q3, err);
+        auto res3 = search_logs_tsv(log, idx, q3, err);
         TEST_CHECK(res3.size() == 1 && res3[0].id == 102);
     }
     std::cout << "  [PASS] 1. Full construction & 2. Multi-record term search\n";
@@ -465,7 +465,7 @@ static void test_e2_comprehensive() {
         TEST_CHECK(in_mem["failure_code_99"].count(104) == 1);
 
         Query q_under; q_under.term = "disk_io";
-        auto res_under = search_logs(log, idx, q_under, err);
+        auto res_under = search_logs_tsv(log, idx, q_under, err);
         TEST_CHECK(res_under.size() == 1 && res_under[0].id == 104);
     }
     std::cout << "  [PASS] 3-6. Case-insensitivity, punctuation, underscores, repeated terms\n";
@@ -568,11 +568,11 @@ static void test_e2_comprehensive() {
         TEST_CHECK(ok);
 
         Query q_old; q_old.term = "disk";
-        auto res_old = search_logs(log, idx, q_old, err);
+        auto res_old = search_logs_tsv(log, idx, q_old, err);
         TEST_CHECK(res_old.size() == 3);
 
         Query q_new; q_new.term = "admin";
-        auto res_new = search_logs(log, idx, q_new, err);
+        auto res_new = search_logs_tsv(log, idx, q_new, err);
         TEST_CHECK(res_new.size() == 2);
     }
     std::cout << "  [PASS] 11 & 19. Incremental indexing & old records remain searchable\n";
@@ -587,7 +587,7 @@ static void test_e2_comprehensive() {
         TEST_CHECK(ok);
 
         Query q_db; q_db.term = "exhausted";
-        auto res_db = search_logs(log, idx, q_db, err);
+        auto res_db = search_logs_tsv(log, idx, q_db, err);
         TEST_CHECK(res_db.size() == 1 && res_db[0].id == 108);
     }
     std::cout << "  [PASS] 12. Restart and resume from checkpoint\n";
@@ -641,7 +641,7 @@ static void test_e2_comprehensive() {
         TEST_CHECK(ok && cp_restored.valid && cp_restored.indexed_records > 0);
 
         Query q; q.term = "admin";
-        auto res = search_logs(log, idx, q, err);
+        auto res = search_logs_tsv(log, idx, q, err);
         TEST_CHECK(res.size() == 2);
     }
     std::cout << "  [PASS] 15. Missing checkpoint gracefully recovered via rebuild (memory leak fixed)\n";
@@ -691,7 +691,7 @@ static void test_e2_comprehensive() {
         bool ok = build_index(log, idx, err);
         TEST_CHECK(ok);
         Query q; q.term = "disk";
-        auto res = search_logs(log, idx, q, err);
+        auto res = search_logs_tsv(log, idx, q, err);
         TEST_CHECK(res.size() == 3);
     }
     std::cout << "  [PASS] 18. Full rebuild directly verified\n";
@@ -1471,7 +1471,7 @@ int main(int argc, char** argv) {
     TEST_CHECK(ok);
     Query q;
     q.term = "read";
-    auto rows = search_logs(log, idx, q, error);
+    auto rows = search_logs_tsv(log, idx, q, error);
     TEST_CHECK(error.empty() && rows.size() == 1 && rows[0].id == 42);
     ok = recover(log, idx, error);
     TEST_CHECK(ok);

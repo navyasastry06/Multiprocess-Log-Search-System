@@ -40,7 +40,8 @@ int serve_http(const std::string& log_path,const std::string& index_path,int por
             }
             if(q.term.empty()){status=400;status_text="Bad Request";body="{\"error\":\"missing q\"}";}
             else {
-                std::string error; auto rows=search_logs(log_path,index_path,q,error);
+                std::string error; (void)log_path; (void)index_path;
+                auto rows=search_logs(q,error);
                 if(!error.empty()){status=500;status_text="Internal Server Error";body="{\"error\":\""+json_escape(error)+"\"}";}
                 else {
                     std::ostringstream out; out<<"{\"count\":"<<rows.size()<<",\"results\":[";
