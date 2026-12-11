@@ -18,7 +18,7 @@ void print_usage() {
         << "  search <term> [--severity S] [--source DS] [--component C] [--from TS] [--to TS] [--mode and|or] [--limit N] [--offset N]\n"
         << "  search --tsv <log> <index> <term>\n"
         << "  recover <log> <index>\n"
-        << "  serve <log> <index> <port>\n";
+        << "  serve <port> | serve <log> <index> <port>\n";
 }
 
 bool parse_int64_arg(const std::string& val, std::int64_t& out) {
@@ -166,8 +166,13 @@ int main(int argc, char** argv) {
         std::cout << error << '\n';
         return 0;
     }
-    if (cmd == "serve" && argc >= 5) {
-        return ls::serve_http(log, idx, std::stoi(argv[4]));
+    if (cmd == "serve") {
+        if (argc == 3) {
+            return ls::serve_http(std::stoi(argv[2]));
+        }
+        if (argc >= 5) {
+            return ls::serve_http(log, idx, std::stoi(argv[4]));
+        }
     }
     std::cerr << "invalid command or missing arguments\n";
     return 2;

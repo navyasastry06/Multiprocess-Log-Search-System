@@ -20,11 +20,27 @@ struct QueryResult {
     std::vector<LogRecord> records;
 };
 
+struct HealthStatus {
+    bool ok = false;
+    bool db_connected = false;
+    bool index_populated = false;
+    double check_ms = 0.0;
+    std::string error;
+};
+
 /// Normalizes severity strings (uppercases and maps WARNING -> WARN).
 std::string normalize_severity(const std::string& raw);
 
 /// Validates whether a non-empty severity string is a recognized severity category.
 bool is_valid_severity(const std::string& severity);
+
+/// Verifies live PostgreSQL connectivity and that index_term/record_term are populated.
+bool check_health(HealthStatus& out, PgConnectionPool* pool = nullptr);
+
+/// Lists distinct source_dataset values from public.source.
+bool list_sources(std::vector<std::string>& out_sources,
+                  std::string& error,
+                  PgConnectionPool* pool = nullptr);
 
 /// Primary E3 search: queries the live Supabase PostgreSQL database using
 /// public.index_term, public.record_term, and public.logs.

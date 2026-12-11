@@ -26,6 +26,18 @@ struct LogRecord {
     std::string event_id;
     std::string event_template;
     bool timestamp_is_complete = false;
+
+    LogRecord() = default;
+    LogRecord(std::uint64_t id_,
+              std::int64_t ts_,
+              std::string sev_,
+              std::string src_,
+              std::string msg_)
+        : id(id_),
+          timestamp(ts_),
+          severity(std::move(sev_)),
+          source(std::move(src_)),
+          message(std::move(msg_)) {}
 };
 
 struct Query {

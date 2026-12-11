@@ -190,6 +190,91 @@ bool is_valid_severity(const std::string& severity) {
            norm == "EMERGENCY" || norm == "FATAL" || norm == "UNKNOWN";
 }
 
+bool check_health(HealthStatus& out, PgConnectionPool* pool) {
+    out = HealthStatus{};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    PgConnectionPool& target_pool = pool ? *pool : default_db_pool();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        out.error.clear();
+        PooledConnection lease;
+        if (!target_pool.acquire(lease, out.error)) {
+            const auto t1 = std::chrono::steady_clock::now();
+            out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return false;
+        }
+
+        std::string q_err;
+        PgResult res = lease->exec_params(
+            "SELECT EXISTS(SELECT 1 FROM public.logs) AS has_logs, "
+            "       EXISTS(SELECT 1 FROM public.index_term) AS has_terms, "
+            "       EXISTS(SELECT 1 FROM public.record_term) AS has_postings",
+            std::vector<std::string>{},
+            q_err
+        );
+        if (!res.is_tuples_ok() || res.row_count() == 0) {
+            const bool stale_reused = lease.reused() && !lease->is_alive();
+            if (!lease->is_alive()) lease.mark_broken();
+            if (stale_reused && attempt == 0) continue;
+            out.error = q_err.empty() ? "health check query failed" : q_err;
+            const auto t1 = std::chrono::steady_clock::now();
+            out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return false;
+        }
+
+        out.db_connected = true;
+        const bool has_terms = (res.value(0, 1) == "t");
+        const bool has_postings = (res.value(0, 2) == "t");
+        out.index_populated = has_terms && has_postings;
+        if (!out.index_populated) {
+            out.error = "database inverted index tables (index_term / record_term) are not populated";
+        }
+        out.ok = out.db_connected && out.index_populated;
+        const auto t1 = std::chrono::steady_clock::now();
+        out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return out.ok;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return false;
+}
+
+bool list_sources(std::vector<std::string>& out_sources,
+                  std::string& error,
+                  PgConnectionPool* pool) {
+    out_sources.clear();
+    error.clear();
+
+    PgConnectionPool& target_pool = pool ? *pool : default_db_pool();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        error.clear();
+        PooledConnection lease;
+        if (!target_pool.acquire(lease, error)) {
+            return false;
+        }
+
+        PgResult res = lease->exec_params(
+            "SELECT source_dataset FROM public.source ORDER BY source_dataset ASC",
+            std::vector<std::string>{},
+            error
+        );
+        if (!res.is_tuples_ok()) {
+            const bool stale_reused = lease.reused() && !lease->is_alive();
+            if (!lease->is_alive()) lease.mark_broken();
+            if (stale_reused && attempt == 0) continue;
+            return false;
+        }
+
+        out_sources.reserve(static_cast<std::size_t>(res.row_count()));
+        for (int i = 0; i < res.row_count(); ++i) {
+            out_sources.push_back(res.value(i, 0));
+        }
+        return true;
+    }
+    return false;
+}
+
 bool search_logs(const Query& query,
                  QueryResult& result,
                  std::string& error,
@@ -223,230 +308,253 @@ bool search_logs(const Query& query,
     }
 
     PgConnectionPool& target_pool = pool ? *pool : default_db_pool();
-    PooledConnection lease;
-    if (!target_pool.acquire(lease, error)) {
-        return false;
-    }
-    result.connect_ms = lease.acquire_connect_ms();
-    result.used_reused_connection = lease.reused();
 
-    std::vector<std::string> candidate_ids;
+    for (int conn_attempt = 0; conn_attempt < 2; ++conn_attempt) {
+        error.clear();
+        result.records.clear();
+        result.total_matches = 0;
+        result.candidate_count = 0;
 
-    if (!tokens.empty()) {
-        const auto cand_t0 = std::chrono::steady_clock::now();
-
-        // Build positional parameter placeholders ($1, $2, ..., $k)
-        std::ostringstream in_list;
-        std::vector<std::string> term_params;
-        term_params.reserve(tokens.size() + 1);
-        for (std::size_t i = 0; i < tokens.size(); ++i) {
-            if (i > 0) in_list << ", ";
-            in_list << '$' << (i + 1);
-            term_params.push_back(tokens[i]);
-        }
-
-        // Step 1: Verify terms against public.index_term
-        const std::string term_sql =
-            "SELECT it.term FROM public.index_term it WHERE it.term IN (" + in_list.str() + ")";
-        PgResult term_res = lease->exec_params(term_sql, term_params, error);
-        if (!term_res.is_tuples_ok()) {
-            if (!lease->is_alive()) lease.mark_broken();
+        PooledConnection lease;
+        if (!target_pool.acquire(lease, error)) {
             return false;
         }
+        result.connect_ms = lease.acquire_connect_ms();
+        result.used_reused_connection = lease.reused();
 
-        const std::size_t matched_term_count = static_cast<std::size_t>(term_res.row_count());
-        if (matched_term_count == 0) {
-            // Confirm index_term / record_term are actually populated before returning 0 results
-            if (!check_db_index_populated(*lease.get(), error)) {
+        std::vector<std::string> candidate_ids;
+
+        if (!tokens.empty()) {
+            const auto cand_t0 = std::chrono::steady_clock::now();
+
+            // Build positional parameter placeholders ($1, $2, ..., $k)
+            std::ostringstream in_list;
+            std::vector<std::string> term_params;
+            term_params.reserve(tokens.size() + 1);
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                if (i > 0) in_list << ", ";
+                in_list << '$' << (i + 1);
+                term_params.push_back(tokens[i]);
+            }
+
+            // Step 1: Verify terms against public.index_term
+            const std::string term_sql =
+                "SELECT it.term FROM public.index_term it WHERE it.term IN (" + in_list.str() + ")";
+            PgResult term_res = lease->exec_params(term_sql, term_params, error);
+            if (!term_res.is_tuples_ok()) {
+                const bool stale_reused = lease.reused() && !lease->is_alive();
                 if (!lease->is_alive()) lease.mark_broken();
+                if (stale_reused && conn_attempt == 0) continue;
                 return false;
             }
-            const auto cand_t1 = std::chrono::steady_clock::now();
-            result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
-            result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
-            return true;
-        }
 
-        if (norm.mode == MatchMode::AND && matched_term_count < tokens.size()) {
-            // At least one required AND term does not exist in index_term
-            const auto cand_t1 = std::chrono::steady_clock::now();
-            result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
-            result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
-            return true;
-        }
+            const std::size_t matched_term_count = static_cast<std::size_t>(term_res.row_count());
+            if (matched_term_count == 0) {
+                // Confirm index_term / record_term are actually populated before returning 0 results
+                if (!check_db_index_populated(*lease.get(), error)) {
+                    const bool stale_reused = lease.reused() && !lease->is_alive();
+                    if (!lease->is_alive()) lease.mark_broken();
+                    if (stale_reused && conn_attempt == 0) continue;
+                    return false;
+                }
+                const auto cand_t1 = std::chrono::steady_clock::now();
+                result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                return true;
+            }
 
-        // Step 2: Retrieve candidate record_ids from public.record_term
-        std::string cand_sql;
-        if (norm.mode == MatchMode::AND) {
-            term_params.push_back(std::to_string(tokens.size()));
-            cand_sql =
-                "SELECT rt.record_id "
-                "FROM public.record_term rt "
-                "JOIN public.index_term it ON it.term = rt.term "
-                "WHERE it.term IN (" + in_list.str() + ") "
-                "GROUP BY rt.record_id "
-                "HAVING COUNT(*) = $" + std::to_string(term_params.size());
-        } else {
-            cand_sql =
-                "SELECT DISTINCT rt.record_id "
-                "FROM public.record_term rt "
-                "JOIN public.index_term it ON it.term = rt.term "
-                "WHERE it.term IN (" + in_list.str() + ")";
-        }
+            if (norm.mode == MatchMode::AND && matched_term_count < tokens.size()) {
+                // At least one required AND term does not exist in index_term
+                const auto cand_t1 = std::chrono::steady_clock::now();
+                result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                return true;
+            }
 
-        PgResult cand_res = lease->exec_params(cand_sql, term_params, error);
-        if (!cand_res.is_tuples_ok()) {
-            if (!lease->is_alive()) lease.mark_broken();
-            return false;
-        }
+            // Step 2: Retrieve candidate record_ids from public.record_term
+            std::string cand_sql;
+            if (norm.mode == MatchMode::AND) {
+                term_params.push_back(std::to_string(tokens.size()));
+                cand_sql =
+                    "SELECT rt.record_id "
+                    "FROM public.record_term rt "
+                    "JOIN public.index_term it ON it.term = rt.term "
+                    "WHERE it.term IN (" + in_list.str() + ") "
+                    "GROUP BY rt.record_id "
+                    "HAVING COUNT(*) = $" + std::to_string(term_params.size());
+            } else {
+                cand_sql =
+                    "SELECT DISTINCT rt.record_id "
+                    "FROM public.record_term rt "
+                    "JOIN public.index_term it ON it.term = rt.term "
+                    "WHERE it.term IN (" + in_list.str() + ")";
+            }
 
-        candidate_ids.reserve(static_cast<std::size_t>(cand_res.row_count()));
-        for (int i = 0; i < cand_res.row_count(); ++i) {
-            candidate_ids.push_back(cand_res.value(i, 0));
-        }
-
-        const auto cand_t1 = std::chrono::steady_clock::now();
-        result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
-        result.candidate_count = candidate_ids.size();
-
-        if (candidate_ids.empty()) {
-            // Ensure record_term itself is not empty/missing if terms existed in index_term
-            if (!check_db_index_populated(*lease.get(), error)) {
+            PgResult cand_res = lease->exec_params(cand_sql, term_params, error);
+            if (!cand_res.is_tuples_ok()) {
+                const bool stale_reused = lease.reused() && !lease->is_alive();
                 if (!lease->is_alive()) lease.mark_broken();
+                if (stale_reused && conn_attempt == 0) continue;
                 return false;
             }
-            result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
-            return true;
+
+            candidate_ids.reserve(static_cast<std::size_t>(cand_res.row_count()));
+            for (int i = 0; i < cand_res.row_count(); ++i) {
+                candidate_ids.push_back(cand_res.value(i, 0));
+            }
+
+            const auto cand_t1 = std::chrono::steady_clock::now();
+            result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+            result.candidate_count = candidate_ids.size();
+
+            if (candidate_ids.empty()) {
+                // Ensure record_term itself is not empty/missing if terms existed in index_term
+                if (!check_db_index_populated(*lease.get(), error)) {
+                    const bool stale_reused = lease.reused() && !lease->is_alive();
+                    if (!lease->is_alive()) lease.mark_broken();
+                    if (stale_reused && conn_attempt == 0) continue;
+                    return false;
+                }
+                result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                return true;
+            }
         }
-    }
 
-    // Step 3: Filter & paginate against public.logs
-    const auto fetch_t0 = std::chrono::steady_clock::now();
+        // Step 3: Filter & paginate against public.logs
+        const auto fetch_t0 = std::chrono::steady_clock::now();
 
-    std::vector<std::string> sql_params;
-    std::vector<std::string> where_clauses;
+        std::vector<std::string> sql_params;
+        std::vector<std::string> where_clauses;
 
-    auto add_param = [&](const std::string& val) -> std::string {
-        sql_params.push_back(val);
-        return "$" + std::to_string(sql_params.size());
-    };
+        auto add_param = [&](const std::string& val) -> std::string {
+            sql_params.push_back(val);
+            return "$" + std::to_string(sql_params.size());
+        };
 
-    if (!candidate_ids.empty()) {
-        std::string p = add_param(format_pg_text_array(candidate_ids));
-        where_clauses.push_back("l.record_id = ANY(" + p + "::text[])");
-    }
-
-    if (!norm.severity.empty()) {
-        if (norm.severity == "UNKNOWN") {
-            where_clauses.push_back("l.severity_category IS NULL");
-        } else if (norm.severity == "WARN") {
-            where_clauses.push_back("UPPER(l.severity_category) IN ('WARN', 'WARNING')");
-        } else {
-            std::string p = add_param(norm.severity);
-            where_clauses.push_back("UPPER(l.severity_category) = " + p);
+        if (!candidate_ids.empty()) {
+            std::string p = add_param(format_pg_text_array(candidate_ids));
+            where_clauses.push_back("l.record_id = ANY(" + p + "::text[])");
         }
-    }
 
-    if (!filter_dataset.empty()) {
-        std::string p = add_param(filter_dataset);
-        where_clauses.push_back("LOWER(l.source_dataset) = LOWER(" + p + ")");
-    }
+        if (!norm.severity.empty()) {
+            if (norm.severity == "UNKNOWN") {
+                where_clauses.push_back("l.severity_category IS NULL");
+            } else if (norm.severity == "WARN") {
+                where_clauses.push_back("l.severity_category IN ('WARN', 'WARNING')");
+            } else {
+                std::string p = add_param(norm.severity);
+                where_clauses.push_back("l.severity_category = " + p);
+            }
+        }
 
-    if (!filter_component.empty()) {
-        std::string p = add_param(filter_component);
-        where_clauses.push_back("LOWER(COALESCE(l.component, '')) = LOWER(" + p + ")");
-    }
-
-    if (norm.from_ts > 0) {
-        std::string p = add_param(std::to_string(norm.from_ts));
-        where_clauses.push_back(
-            "l.event_timestamp IS NOT NULL AND l.event_timestamp >= to_timestamp(" + p + "::double precision)");
-    }
-
-    if (norm.to_ts < INT64_MAX) {
-        std::string p = add_param(std::to_string(norm.to_ts));
-        if (norm.from_ts > 0) {
-            where_clauses.push_back("l.event_timestamp <= to_timestamp(" + p + "::double precision)");
-        } else {
+        if (!filter_dataset.empty()) {
+            std::string p = add_param(filter_dataset);
             where_clauses.push_back(
-                "(l.event_timestamp IS NULL OR l.event_timestamp <= to_timestamp(" + p + "::double precision))");
+                "l.source_dataset = COALESCE("
+                "(SELECT s.source_dataset FROM public.source s WHERE LOWER(s.source_dataset) = LOWER(" + p + ") LIMIT 1), "
+                + p + ")");
         }
-    }
 
-    std::ostringstream where_sql;
-    if (!where_clauses.empty()) {
-        where_sql << "WHERE ";
-        for (std::size_t i = 0; i < where_clauses.size(); ++i) {
-            if (i > 0) where_sql << " AND ";
-            where_sql << where_clauses[i];
+        if (!filter_component.empty()) {
+            std::string p = add_param(filter_component);
+            where_clauses.push_back("LOWER(COALESCE(l.component, '')) = LOWER(" + p + ")");
         }
-    }
 
-    std::ostringstream page_sql;
-    page_sql << "ORDER BY engine_record_id ASC ";
-    if (norm.limit > 0) {
-        std::string p = add_param(std::to_string(norm.limit));
-        page_sql << "LIMIT " << p << "::bigint ";
-    }
-    if (norm.offset > 0) {
-        std::string p = add_param(std::to_string(norm.offset));
-        page_sql << "OFFSET " << p << "::bigint ";
-    }
-
-    const std::string final_sql =
-        "WITH matched AS ("
-        "  SELECT "
-        "    l.record_id, "
-        "    l.engine_record_id, "
-        "    COALESCE(FLOOR(EXTRACT(EPOCH FROM l.event_timestamp))::bigint, 0) AS ts_epoch, "
-        "    l.timestamp_is_complete, "
-        "    COALESCE(l.severity_raw, '') AS severity_raw, "
-        "    CASE "
-        "      WHEN l.severity_category IS NULL THEN 'UNKNOWN' "
-        "      WHEN UPPER(l.severity_category) = 'WARNING' THEN 'WARN' "
-        "      ELSE UPPER(l.severity_category) "
-        "    END AS severity, "
-        "    l.source_dataset, "
-        "    COALESCE(l.component, '') AS component, "
-        "    COALESCE(l.content, '') AS content, "
-        "    COALESCE(l.event_id, '') AS event_id, "
-        "    COALESCE(l.event_template, '') AS event_template "
-        "  FROM public.logs l "
-        "  " + where_sql.str() +
-        "), total AS ("
-        "  SELECT COUNT(*)::bigint AS total_matches FROM matched"
-        ") "
-        "SELECT "
-        "  t.total_matches, "
-        "  p.record_id, p.engine_record_id, p.ts_epoch, p.timestamp_is_complete, "
-        "  p.severity_raw, p.severity, p.source_dataset, p.component, "
-        "  p.content, p.event_id, p.event_template "
-        "FROM total t "
-        "LEFT JOIN LATERAL (SELECT * FROM matched " + page_sql.str() + ") p ON TRUE";
-
-    PgResult fetch_res = lease->exec_params(final_sql, sql_params, error);
-    if (!fetch_res.is_tuples_ok()) {
-        if (!lease->is_alive()) lease.mark_broken();
-        return false;
-    }
-
-    if (fetch_res.row_count() > 0) {
-        const std::string tot_str = fetch_res.value(0, 0);
-        result.total_matches = tot_str.empty() ? 0 : static_cast<std::size_t>(std::stoull(tot_str));
-        if (tokens.empty()) {
-            result.candidate_count = result.total_matches;
+        if (norm.from_ts > 0) {
+            std::string p = add_param(std::to_string(norm.from_ts));
+            where_clauses.push_back(
+                "l.event_timestamp IS NOT NULL AND l.event_timestamp >= to_timestamp(" + p + "::double precision)");
         }
-        result.records.reserve(static_cast<std::size_t>(fetch_res.row_count()));
-        for (int i = 0; i < fetch_res.row_count(); ++i) {
-            if (fetch_res.is_null(i, 1)) continue; // LEFT JOIN LATERAL produced stats-only row
-            result.records.push_back(row_to_record(fetch_res, i, 1));
+
+        if (norm.to_ts < INT64_MAX) {
+            std::string p = add_param(std::to_string(norm.to_ts + 1));
+            if (norm.from_ts > 0) {
+                where_clauses.push_back("l.event_timestamp < to_timestamp(" + p + "::double precision)");
+            } else {
+                where_clauses.push_back(
+                    "(l.event_timestamp IS NULL OR l.event_timestamp < to_timestamp(" + p + "::double precision))");
+            }
         }
+
+        std::ostringstream where_sql;
+        if (!where_clauses.empty()) {
+            where_sql << "WHERE ";
+            for (std::size_t i = 0; i < where_clauses.size(); ++i) {
+                if (i > 0) where_sql << " AND ";
+                where_sql << where_clauses[i];
+            }
+        }
+
+        std::ostringstream page_sql;
+        page_sql << "ORDER BY engine_record_id ASC ";
+        if (norm.limit > 0) {
+            std::string p = add_param(std::to_string(norm.limit));
+            page_sql << "LIMIT " << p << "::bigint ";
+        }
+        if (norm.offset > 0) {
+            std::string p = add_param(std::to_string(norm.offset));
+            page_sql << "OFFSET " << p << "::bigint ";
+        }
+
+        const std::string final_sql =
+            "WITH matched AS ("
+            "  SELECT "
+            "    l.record_id, "
+            "    l.engine_record_id, "
+            "    COALESCE(FLOOR(EXTRACT(EPOCH FROM l.event_timestamp))::bigint, 0) AS ts_epoch, "
+            "    l.timestamp_is_complete, "
+            "    COALESCE(l.severity_raw, '') AS severity_raw, "
+            "    CASE "
+            "      WHEN l.severity_category IS NULL THEN 'UNKNOWN' "
+            "      WHEN UPPER(l.severity_category) = 'WARNING' THEN 'WARN' "
+            "      ELSE UPPER(l.severity_category) "
+            "    END AS severity, "
+            "    l.source_dataset, "
+            "    COALESCE(l.component, '') AS component, "
+            "    COALESCE(l.content, '') AS content, "
+            "    COALESCE(l.event_id, '') AS event_id, "
+            "    COALESCE(l.event_template, '') AS event_template "
+            "  FROM public.logs l "
+            "  " + where_sql.str() +
+            "), total AS ("
+            "  SELECT COUNT(*)::bigint AS total_matches FROM matched"
+            ") "
+            "SELECT "
+            "  t.total_matches, "
+            "  p.record_id, p.engine_record_id, p.ts_epoch, p.timestamp_is_complete, "
+            "  p.severity_raw, p.severity, p.source_dataset, p.component, "
+            "  p.content, p.event_id, p.event_template "
+            "FROM total t "
+            "LEFT JOIN LATERAL (SELECT * FROM matched " + page_sql.str() + ") p ON TRUE";
+
+        PgResult fetch_res = lease->exec_params(final_sql, sql_params, error);
+        if (!fetch_res.is_tuples_ok()) {
+            const bool stale_reused = lease.reused() && !lease->is_alive();
+            if (!lease->is_alive()) lease.mark_broken();
+            if (stale_reused && conn_attempt == 0) continue;
+            return false;
+        }
+
+        if (fetch_res.row_count() > 0) {
+            const std::string tot_str = fetch_res.value(0, 0);
+            result.total_matches = tot_str.empty() ? 0 : static_cast<std::size_t>(std::stoull(tot_str));
+            if (tokens.empty()) {
+                result.candidate_count = result.total_matches;
+            }
+            result.records.reserve(static_cast<std::size_t>(fetch_res.row_count()));
+            for (int i = 0; i < fetch_res.row_count(); ++i) {
+                if (fetch_res.is_null(i, 1)) continue; // LEFT JOIN LATERAL produced stats-only row
+                result.records.push_back(row_to_record(fetch_res, i, 1));
+            }
+        }
+
+        const auto fetch_t1 = std::chrono::steady_clock::now();
+        result.fetch_ms = std::chrono::duration<double, std::milli>(fetch_t1 - fetch_t0).count();
+        result.latency_ms = std::chrono::duration<double, std::milli>(fetch_t1 - total_t0).count();
+        return true;
     }
 
-    const auto fetch_t1 = std::chrono::steady_clock::now();
-    result.fetch_ms = std::chrono::duration<double, std::milli>(fetch_t1 - fetch_t0).count();
-    result.latency_ms = std::chrono::duration<double, std::milli>(fetch_t1 - total_t0).count();
-    return true;
+    return false;
 }
 
 std::vector<LogRecord> search_logs(const Query& query, std::string& error) {

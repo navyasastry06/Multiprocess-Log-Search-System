@@ -2,6 +2,7 @@
 #include "logsearch/e1_ingestion.hpp"
 #include "logsearch/e2_index.hpp"
 #include "logsearch/e3_query.hpp"
+#include "logsearch/e4_http.hpp"
 #include "logsearch/e5_recovery.hpp"
 #include <algorithm>
 #include <atomic>
@@ -21,9 +22,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #else
+#include <arpa/inet.h>
 #include <cerrno>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1425,6 +1431,629 @@ static void test_e2_phase25_corrections() {
     std::cout << ">>> All Phase 2.5 Test Suite Cases PASSED successfully!\n\n";
 }
 
+// -----------------------------------------------------------------------------
+// Phases 6-7 Test Suite: Offline E3 Validation, Error Handling, TSV Mode & E4 HTTP
+// -----------------------------------------------------------------------------
+static void test_e3_e4_offline_validation_and_http() {
+    using namespace ls;
+    std::cout << ">>> Running E3/E4 Offline Validation, Error Handling & HTTP Test Suite...\n";
+
+    // 1. Severity normalization & validation
+    TEST_CHECK(normalize_severity("warning") == "WARN");
+    TEST_CHECK(normalize_severity("WARN") == "WARN");
+    TEST_CHECK(normalize_severity(" Error ") == "ERROR");
+    TEST_CHECK(is_valid_severity("WARNING"));
+    TEST_CHECK(is_valid_severity("unknown"));
+    TEST_CHECK(!is_valid_severity("BOGUS_LEVEL"));
+
+    // 2. Query validation errors (must fail before DB without TSV fallback)
+    {
+        Query q;
+        q.term = "database";
+        q.severity = "NOT_A_REAL_SEVERITY";
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("invalid severity") != std::string::npos);
+    }
+    {
+        Query q;
+        q.term = "database";
+        q.from_ts = 200;
+        q.to_ts = 100;
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("timestamp range") != std::string::npos);
+    }
+    {
+        Query q;
+        q.term = "database";
+        q.from_ts = -1;
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("timestamp range") != std::string::npos);
+    }
+    {
+        Query q;
+        q.term = "database";
+        q.limit = -5;
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("pagination") != std::string::npos);
+    }
+    {
+        Query q;
+        q.term = "database";
+        q.offset = -1;
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("pagination") != std::string::npos);
+    }
+    {
+        Query q;
+        q.term = "database";
+        q.source = "Android/WindowManager";
+        q.component = "OtherComp";
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err));
+        TEST_CHECK(err.find("conflicting") != std::string::npos);
+    }
+    std::cout << "  [PASS] Query validation (severity, timestamp range, pagination, conflicting source)\n";
+
+    // 3. Missing / punctuation-only term yields 0 results without DB error
+    {
+        Query q;
+        q.term = "";
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(search_logs(q, res, err));
+        TEST_CHECK(err.empty() && res.records.empty() && res.total_matches == 0);
+    }
+    {
+        Query q;
+        q.term = "!!! --- ...";
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(search_logs(q, res, err));
+        TEST_CHECK(err.empty() && res.records.empty() && res.total_matches == 0);
+    }
+    std::cout << "  [PASS] Missing / punctuation-only term returns 0 results without error\n";
+
+    // 4. Unreachable DB / missing config fails explicitly (no silent TSV fallback)
+    {
+        PgConnectionPool bad_pool(2);
+        DbConfig bad_cfg;
+        bad_cfg.host = "127.0.0.1";
+        bad_cfg.port = "1";
+        bad_cfg.dbname = "postgres";
+        bad_cfg.user = "postgres";
+        bad_cfg.password = "wrong";
+        bad_cfg.sslmode = "disable";
+        bad_cfg.connect_timeout = "1";
+        bad_pool.configure(bad_cfg);
+
+        Query q;
+        q.term = "database";
+        QueryResult res;
+        std::string err;
+        TEST_CHECK(!search_logs(q, res, err, &bad_pool));
+        TEST_CHECK(!err.empty());
+
+        // E4 surfaces DB errors as 500 on /search and 503 on /health + /sources
+        HttpResponse hr = handle_http_request("GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
+        TEST_CHECK(hr.status == 500);
+        TEST_CHECK(hr.body.find("\"error\"") != std::string::npos);
+
+        HttpResponse hh = handle_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
+        TEST_CHECK(hh.status == 503);
+        TEST_CHECK(hh.body.find("\"e3_ready\":false") != std::string::npos);
+
+        HttpResponse hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
+        TEST_CHECK(hs.status == 503);
+
+        // E4 concurrent HttpServer worker pool offline test (including client early disconnect)
+        HttpServer srv(4, 16);
+        std::string srv_err;
+        TEST_CHECK(srv.start_async(0, &bad_pool, srv_err));
+        const int port = srv.bound_port();
+        TEST_CHECK(port > 0);
+
+        auto tcp_exchange = [port](const std::string& payload, bool disconnect_immediately) -> std::string {
+#ifdef _WIN32
+            WSADATA wsa{};
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+            SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+            TEST_CHECK(s != INVALID_SOCKET);
+#else
+            int s = ::socket(AF_INET, SOCK_STREAM, 0);
+            TEST_CHECK(s >= 0);
+#endif
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<unsigned short>(port));
+            TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            if (!disconnect_immediately) {
+                ::send(s, payload.data(), static_cast<int>(payload.size()), 0);
+                std::string resp;
+                char buf[4096];
+                for (;;) {
+                    int n = ::recv(s, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    resp.append(buf, static_cast<std::size_t>(n));
+                }
+#ifdef _WIN32
+                closesocket(s);
+#else
+                ::close(s);
+#endif
+                return resp;
+            }
+#ifdef _WIN32
+            closesocket(s);
+#else
+            ::close(s);
+#endif
+            return {};
+        };
+
+        // Disconnect without sending bytes
+        tcp_exchange("", true);
+
+        // Concurrent invalid/health requests through worker pool
+        std::vector<std::thread> clients;
+        std::vector<std::string> responses(4);
+        for (int i = 0; i < 4; ++i) {
+            clients.emplace_back([&, i]() {
+                if (i % 2 == 0) {
+                    responses[i] = tcp_exchange("GET /search?q=err&mode=xor HTTP/1.1\r\nHost: localhost\r\n\r\n", false);
+                } else {
+                    responses[i] = tcp_exchange("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", false);
+                }
+            });
+        }
+        for (auto& c : clients) c.join();
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 0) TEST_CHECK(responses[i].find("400 Bad Request") != std::string::npos);
+            else TEST_CHECK(responses[i].find("503 Service Unavailable") != std::string::npos);
+        }
+        srv.stop();
+    }
+    std::cout << "  [PASS] DB failure (500/503), concurrent E4 worker pool, and client disconnect verified\n";
+
+    // 5. Explicit offline TSV mode (AND/OR, WARNING->WARN, source/component, timestamp=0, pagination)
+    {
+        const std::string log = "temp_e3_tsv.log";
+        const std::string idx = "temp_e3_tsv.idx";
+        clean_test_files(log, idx);
+        {
+            std::ofstream out(log, std::ios::binary);
+            out << serialize(LogRecord{1, 0, "WARNING", "Android/WindowManager", "disk timeout detected"});
+            out << serialize(LogRecord{2, 1700000010, "ERROR", "Hadoop/DFSClient", "disk error on datanode"});
+            out << serialize(LogRecord{3, 1700000020, "WARN", "CustomApp/Backend", "database error detected"});
+        }
+        std::string err;
+        TEST_CHECK(build_index(log, idx, err));
+
+        Query q_and;
+        q_and.term = "disk error";
+        q_and.mode = MatchMode::AND;
+        auto r_and = search_logs_tsv(log, idx, q_and, err);
+        TEST_CHECK(err.empty() && r_and.size() == 1 && r_and[0].id == 2);
+
+        Query q_or;
+        q_or.term = "disk database";
+        q_or.mode = MatchMode::OR;
+        q_or.severity = "WARN";
+        auto r_or = search_logs_tsv(log, idx, q_or, err);
+        TEST_CHECK(err.empty() && r_or.size() == 2 && r_or[0].id == 1 && r_or[1].id == 3);
+
+        Query q_ts;
+        q_ts.term = "disk";
+        q_ts.from_ts = 1;
+        auto r_ts = search_logs_tsv(log, idx, q_ts, err);
+        TEST_CHECK(err.empty() && r_ts.size() == 1 && r_ts[0].id == 2);
+
+        Query q_page;
+        q_page.term = "disk";
+        q_page.limit = 1;
+        q_page.offset = 1;
+        auto r_page = search_logs_tsv(log, idx, q_page, err);
+        TEST_CHECK(err.empty() && r_page.size() == 1 && r_page[0].id == 2);
+
+        clean_test_files(log, idx);
+    }
+    std::cout << "  [PASS] Explicit offline search_logs_tsv mode verified\n";
+
+    // 6. E4 HTTP parsing, URL decoding, JSON escaping, and status codes
+    {
+        TEST_CHECK(json_escape("a\"b\\c\nd\te\x01") == "a\\\"b\\\\c\\nd\\te\\u0001");
+        std::string decoded;
+        TEST_CHECK(url_decode("disk%20error+test%2F1", decoded) && decoded == "disk error test/1");
+        TEST_CHECK(!url_decode("bad%2", decoded));
+
+        TEST_CHECK(handle_http_request("OPTIONS /search HTTP/1.1\r\n\r\n").status == 204);
+        TEST_CHECK(handle_http_request("POST /search HTTP/1.1\r\n\r\n").status == 405);
+        TEST_CHECK(handle_http_request("GET /unknown HTTP/1.1\r\n\r\n").status == 404);
+        TEST_CHECK(handle_http_request("GET /search?q=err&from=notanumber HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&mode=xor HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&severity=INVALID HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&limit=-1 HTTP/1.1\r\n\r\n").status == 400);
+
+        HttpResponse empty_q = handle_http_request("GET /search?q= HTTP/1.1\r\n\r\n");
+        TEST_CHECK(empty_q.status == 200);
+        TEST_CHECK(empty_q.body.find("\"count\":0") != std::string::npos);
+    }
+    std::cout << "  [PASS] E4 HTTP validation, URL decoding, JSON escaping, and status codes\n";
+    std::cout << ">>> All E3/E4 Offline Validation & HTTP Tests PASSED!\n\n";
+}
+
+// -----------------------------------------------------------------------------
+// Phases 8-9 Test Suite: Live Supabase Verification, Ground Truth & Benchmarks
+// -----------------------------------------------------------------------------
+static void test_e3_e4_live_supabase() {
+    using namespace ls;
+    std::cout << ">>> Running Phases 8-9 Live Supabase Verification & Evaluation Suite...\n";
+
+    // Force fresh pool to observe cold connect vs connection reuse deterministically
+    default_db_pool().clear();
+
+    // 1. Single-term search ("database") + connection reuse check
+    {
+        Query q;
+        q.term = "database";
+        QueryResult r1;
+        std::string err;
+        TEST_CHECK(search_logs(q, r1, err));
+        TEST_CHECK(err.empty());
+        TEST_CHECK(!r1.used_reused_connection);
+        TEST_CHECK(r1.connect_ms > 0.0);
+        TEST_CHECK(r1.candidate_count == 7 && r1.total_matches == 7 && r1.records.size() == 7);
+        TEST_CHECK(r1.records.back().record_id == "CustomApp:1796019253");
+        TEST_CHECK(r1.records.back().severity == "WARN");
+        TEST_CHECK(r1.records.back().source == "CustomApp/Backend");
+
+        // Duplicate tokens should deduplicate to the exact same 7 matches and reuse the pooled connection
+        Query q_dup;
+        q_dup.term = "DATABASE database Database!";
+        QueryResult r2;
+        TEST_CHECK(search_logs(q_dup, r2, err));
+        TEST_CHECK(err.empty());
+        TEST_CHECK(r2.used_reused_connection);
+        TEST_CHECK(r2.tokens.size() == 1 && r2.tokens[0] == "database");
+        TEST_CHECK(r2.total_matches == 7 && r2.records.size() == 7);
+        std::cout << "  [PASS] 1. Single-term ('database' = 7), dedup, and pooled connection reuse verified\n";
+    }
+
+    // 2. Multi-term AND vs OR
+    {
+        Query q_and;
+        q_and.term = "disk error";
+        q_and.mode = MatchMode::AND;
+        QueryResult res_and;
+        std::string err;
+        TEST_CHECK(search_logs(q_and, res_and, err) && err.empty());
+        TEST_CHECK(res_and.candidate_count == 0 && res_and.total_matches == 0);
+
+        Query q_or;
+        q_or.term = "disk error";
+        q_or.mode = MatchMode::OR;
+        q_or.limit = 10;
+        q_or.offset = 0;
+        QueryResult res_or_p1;
+        TEST_CHECK(search_logs(q_or, res_or_p1, err) && err.empty());
+        TEST_CHECK(res_or_p1.candidate_count == 1719 && res_or_p1.total_matches == 1719);
+        TEST_CHECK(res_or_p1.records.size() == 10);
+
+        q_or.offset = 10;
+        QueryResult res_or_p2;
+        TEST_CHECK(search_logs(q_or, res_or_p2, err) && err.empty());
+        TEST_CHECK(res_or_p2.total_matches == 1719 && res_or_p2.records.size() == 10);
+        TEST_CHECK(res_or_p1.records.back().id < res_or_p2.records.front().id);
+
+        // Multi-term AND with actual co-occurring terms ("connection broken")
+        Query q_cb;
+        q_cb.term = "connection broken";
+        q_cb.mode = MatchMode::AND;
+        QueryResult res_cb;
+        TEST_CHECK(search_logs(q_cb, res_cb, err) && err.empty());
+        TEST_CHECK(res_cb.total_matches > 0);
+        std::cout << "  [PASS] 2. Multi-term AND/OR + pagination verified ('connection broken' = "
+                  << res_cb.total_matches << " matches, 'disk OR error' = 1719)\n";
+    }
+
+    // 3. Severity (WARN == WARNING, UNKNOWN) + Source + Combined filters
+    {
+        std::string err;
+        Query q_warn;
+        q_warn.term = "error";
+        q_warn.severity = "WARN";
+        QueryResult r_warn;
+        TEST_CHECK(search_logs(q_warn, r_warn, err) && err.empty());
+
+        Query q_warning;
+        q_warning.term = "error";
+        q_warning.severity = "WARNING";
+        QueryResult r_warning;
+        if (!search_logs(q_warning, r_warning, err)) {
+            std::cerr << "q_warning error: " << err << "\n";
+            TEST_CHECK(false);
+        }
+        TEST_CHECK(err.empty());
+        TEST_CHECK(r_warn.total_matches == 294 && r_warning.total_matches == 294);
+
+        Query q_unk;
+        q_unk.term = "database";
+        q_unk.severity = "UNKNOWN";
+        QueryResult r_unk;
+        TEST_CHECK(search_logs(q_unk, r_unk, err) && err.empty());
+        TEST_CHECK(r_unk.total_matches == 2); // Mac:362 and Mac:1156
+
+        Query q_src;
+        q_src.term = "error";
+        q_src.source = "Android";
+        QueryResult r_src;
+        TEST_CHECK(search_logs(q_src, r_src, err) && err.empty());
+        TEST_CHECK(r_src.total_matches == 3);
+
+        Query q_comp;
+        q_comp.term = "database";
+        q_comp.severity = "WARN";
+        q_comp.source = "CustomApp/Backend";
+        QueryResult r_comp;
+        TEST_CHECK(search_logs(q_comp, r_comp, err) && err.empty());
+        TEST_CHECK(r_comp.total_matches == 1 && r_comp.records[0].record_id == "CustomApp:1796019253");
+
+        // Verify all 18 source datasets in Supabase are searchable
+        const std::vector<std::string> all_sources = {
+            "Android", "Apache", "AuthService", "BGL", "CustomApp", "Hadoop",
+            "HDFS", "HealthApp", "HPC", "Linux", "Mac", "OpenSSH",
+            "OpenStack", "Proxifier", "Thunderbird", "WebGateway", "Windows", "Zookeeper"
+        };
+        for (const auto& ds : all_sources) {
+            Query qs;
+            qs.source = ds;
+            qs.limit = 1;
+            QueryResult rs;
+            TEST_CHECK(search_logs(qs, rs, err) && err.empty());
+            TEST_CHECK(rs.total_matches >= 1 && rs.records.size() == 1);
+            TEST_CHECK(rs.records[0].source_dataset == ds);
+        }
+        std::cout << "  [PASS] 3. Severity (WARN/WARNING/UNKNOWN), source/component, and all 18 datasets verified\n";
+    }
+
+    // 4. Timestamp range & NULL timestamp handling
+    {
+        std::string err;
+        // 'database' has 2 Mac records with timestamp=0 (NULL) and 5 with non-null timestamps
+        Query q_incl;
+        q_incl.term = "database";
+        q_incl.from_ts = 0;
+        q_incl.to_ts = 1494893381; // Excludes CustomApp (2026), keeps Mac (NULL) + BGL + OpenStack
+        QueryResult r_incl;
+        TEST_CHECK(search_logs(q_incl, r_incl, err) && err.empty());
+        TEST_CHECK(r_incl.total_matches == 6);
+
+        Query q_excl;
+        q_excl.term = "database";
+        q_excl.from_ts = 1; // Excludes NULL/0 timestamps
+        q_excl.to_ts = 1494893381;
+        QueryResult r_excl;
+        TEST_CHECK(search_logs(q_excl, r_excl, err) && err.empty());
+        TEST_CHECK(r_excl.total_matches == 4);
+        std::cout << "  [PASS] 4. Timestamp range & NULL/0 handling verified (6 with NULLs, 4 with from_ts=1)\n";
+    }
+
+    // 5. Missing term in live DB + invalid credentials error
+    {
+        Query q_miss;
+        q_miss.term = "nonexistent_term_xyz_999";
+        QueryResult r_miss;
+        std::string err;
+        TEST_CHECK(search_logs(q_miss, r_miss, err) && err.empty());
+        TEST_CHECK(r_miss.total_matches == 0 && r_miss.candidate_count == 0);
+
+        DbConfig cfg;
+        TEST_CHECK(load_db_config(cfg, err));
+        cfg.password = "definitely_wrong_password_123";
+        PgConnectionPool bad_auth_pool(1);
+        bad_auth_pool.configure(cfg);
+        Query q_auth;
+        q_auth.term = "database";
+        QueryResult r_auth;
+        TEST_CHECK(!search_logs(q_auth, r_auth, err, &bad_auth_pool));
+        TEST_CHECK(!err.empty());
+        std::cout << "  [PASS] 5. Missing term (0 results) & invalid Supabase credentials error verified\n";
+    }
+
+    // 6. Concurrent multi-thread pool safety (4 threads querying simultaneously)
+    {
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([]() {
+                Query q;
+                q.term = "database";
+                QueryResult res;
+                std::string err;
+                TEST_CHECK(search_logs(q, res, err) && err.empty());
+                TEST_CHECK(res.total_matches == 7);
+            });
+        }
+        for (auto& w : workers) w.join();
+        std::cout << "  [PASS] 6. Concurrent 4-thread PgConnectionPool queries verified\n";
+    }
+
+    // 7. Live E4 HTTP endpoints (/health, /sources, /search) & concurrent worker pool over TCP
+    {
+        HttpResponse hh = handle_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(hh.status == 200);
+        TEST_CHECK(hh.body.find("\"e3_ready\":true") != std::string::npos);
+        TEST_CHECK(hh.body.find("\"db_connected\":true") != std::string::npos);
+
+        HttpResponse hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(hs.status == 200);
+        TEST_CHECK(hs.body.find("\"Android\"") != std::string::npos);
+        TEST_CHECK(hs.body.find("\"CustomApp\"") != std::string::npos);
+
+        HttpResponse hr = handle_http_request(
+            "GET /search?q=database&limit=3&offset=0 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(hr.status == 200);
+        TEST_CHECK(hr.body.find("\"count\":3") != std::string::npos);
+        TEST_CHECK(hr.body.find("\"total_matches\":7") != std::string::npos);
+        TEST_CHECK(hr.body.find("\"candidate_count\":7") != std::string::npos);
+
+        // Concurrent live TCP requests against E4 HttpServer worker pool
+        HttpServer live_srv(4, 32);
+        std::string srv_err;
+        TEST_CHECK(live_srv.start_async(0, nullptr, srv_err));
+        const int live_port = live_srv.bound_port();
+        const std::vector<std::pair<std::string, std::string>> http_cases = {
+            {"GET /search?q=database&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":7"},
+            {"GET /search?q=error&severity=WARN&source=Hadoop HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":2"},
+            {"GET /search?q=disk%20error&mode=or&limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":1719"},
+            {"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"e3_ready\":true"}
+        };
+        std::vector<std::thread> clients;
+        std::vector<std::string> resps(http_cases.size());
+        for (std::size_t i = 0; i < http_cases.size(); ++i) {
+            clients.emplace_back([&, i]() {
+#ifdef _WIN32
+                SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s != INVALID_SOCKET);
+#else
+                int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s >= 0);
+#endif
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(static_cast<unsigned short>(live_port));
+                TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                ::send(s, http_cases[i].first.data(), static_cast<int>(http_cases[i].first.size()), 0);
+                char buf[4096];
+                for (;;) {
+                    int n = ::recv(s, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    resps[i].append(buf, static_cast<std::size_t>(n));
+                }
+#ifdef _WIN32
+                closesocket(s);
+#else
+                ::close(s);
+#endif
+            });
+        }
+        for (auto& c : clients) c.join();
+        live_srv.stop();
+        for (std::size_t i = 0; i < http_cases.size(); ++i) {
+            TEST_CHECK(resps[i].find("200 OK") != std::string::npos);
+            TEST_CHECK(resps[i].find(http_cases[i].second) != std::string::npos);
+        }
+        std::cout << "  [PASS] 7. E4 /health, /sources, /search & 4 concurrent TCP clients verified\n";
+    }
+
+    // 8. Phase 9: Ground-truth SQL verification + 5-repetition latency benchmarks
+    {
+        PooledConnection lease;
+        std::string err;
+        TEST_CHECK(default_db_pool().acquire(lease, err));
+
+        // Direct SQL ground truth check for 4 benchmark queries
+        const struct {
+            const char* name;
+            Query q;
+            const char* ground_truth_sql;
+        } cases[] = {
+            {
+                "Q1: single-term 'database'",
+                Query{"database", "", "", "", 0, INT64_MAX, MatchMode::AND, 0, 0},
+                "SELECT engine_record_id FROM public.logs l "
+                "WHERE EXISTS (SELECT 1 FROM public.record_term rt WHERE rt.record_id = l.record_id AND rt.term = 'database') "
+                "ORDER BY engine_record_id ASC"
+            },
+            {
+                "Q2: multi-term AND 'connection broken'",
+                Query{"connection broken", "", "", "", 0, INT64_MAX, MatchMode::AND, 0, 0},
+                "SELECT engine_record_id FROM public.logs l "
+                "WHERE EXISTS (SELECT 1 FROM public.record_term rt WHERE rt.record_id = l.record_id AND rt.term = 'connection') "
+                "  AND EXISTS (SELECT 1 FROM public.record_term rt WHERE rt.record_id = l.record_id AND rt.term = 'broken') "
+                "ORDER BY engine_record_id ASC"
+            },
+            {
+                "Q3: multi-term OR 'disk error' (limit 20)",
+                Query{"disk error", "", "", "", 0, INT64_MAX, MatchMode::OR, 20, 0},
+                "SELECT engine_record_id FROM public.logs l "
+                "WHERE EXISTS (SELECT 1 FROM public.record_term rt WHERE rt.record_id = l.record_id AND rt.term IN ('disk', 'error')) "
+                "ORDER BY engine_record_id ASC LIMIT 20"
+            },
+            {
+                "Q4: combined 'error' + WARN + Hadoop",
+                Query{"error", "WARN", "Hadoop", "", 0, INT64_MAX, MatchMode::AND, 0, 0},
+                "SELECT engine_record_id FROM public.logs l "
+                "WHERE EXISTS (SELECT 1 FROM public.record_term rt WHERE rt.record_id = l.record_id AND rt.term = 'error') "
+                "  AND l.severity_category IN ('WARN', 'WARNING') AND l.source_dataset = 'Hadoop' "
+                "ORDER BY engine_record_id ASC"
+            }
+        };
+
+        std::cout << "\n  --- Phase 9: Ground-Truth Precision/Recall & 5-Run Latency Benchmark ---\n";
+
+        // Cold connection benchmark (5 repetitions)
+        DbConfig cfg;
+        TEST_CHECK(load_db_config(cfg, err));
+        double c_min = 1e9, c_max = 0.0, c_sum = 0.0;
+        for (int i = 0; i < 5; ++i) {
+            PgConnection c;
+            double ms = 0.0;
+            TEST_CHECK(c.connect(cfg, ms, err));
+            c_min = std::min(c_min, ms);
+            c_max = std::max(c_max, ms);
+            c_sum += ms;
+        }
+        std::cout << "  Cold DB Connect (5 runs): avg=" << (c_sum / 5.0)
+                  << " ms, min=" << c_min << " ms, max=" << c_max << " ms\n";
+
+        for (const auto& tc : cases) {
+            PgResult gt = lease->exec_params(tc.ground_truth_sql, std::vector<std::string>{}, err);
+            TEST_CHECK(gt.is_tuples_ok());
+            std::vector<std::uint64_t> expected_ids;
+            for (int r = 0; r < gt.row_count(); ++r) {
+                expected_ids.push_back(std::stoull(gt.value(r, 0)));
+            }
+
+            double lat_min = 1e9, lat_max = 0.0, lat_sum = 0.0;
+            double cand_sum = 0.0, fetch_sum = 0.0;
+            QueryResult last_res;
+            for (int rep = 0; rep < 5; ++rep) {
+                TEST_CHECK(search_logs(tc.q, last_res, err) && err.empty());
+                lat_min = std::min(lat_min, last_res.latency_ms);
+                lat_max = std::max(lat_max, last_res.latency_ms);
+                lat_sum += last_res.latency_ms;
+                cand_sum += last_res.candidate_ms;
+                fetch_sum += last_res.fetch_ms;
+            }
+
+            TEST_CHECK(last_res.records.size() == expected_ids.size());
+            for (std::size_t idx = 0; idx < expected_ids.size(); ++idx) {
+                TEST_CHECK(last_res.records[idx].id == expected_ids[idx]);
+            }
+
+            std::cout << "  " << tc.name
+                      << " | matches=" << expected_ids.size()
+                      << " | P=100% R=100%"
+                      << " | latency(avg/min/max)=" << (lat_sum / 5.0) << "/" << lat_min << "/" << lat_max << " ms"
+                      << " (cand_avg=" << (cand_sum / 5.0) << " ms, fetch_avg=" << (fetch_sum / 5.0) << " ms)\n";
+        }
+    }
+
+    std::cout << ">>> All Phases 8-9 Live Supabase Verification & Evaluation PASSED!\n\n";
+}
+
 int main(int argc, char** argv) {
     using namespace ls;
 
@@ -1554,6 +2183,16 @@ int main(int argc, char** argv) {
 
     // 10. Phase 2.5: Retry Accounting & Deterministic Lock Contention Suite
     test_e2_phase25_corrections();
+
+    // 11. Phases 6-7: E3/E4 Offline Validation, Error Handling & HTTP Suite
+    test_e3_e4_offline_validation_and_http();
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--live-db") {
+            test_e3_e4_live_supabase();
+            break;
+        }
+    }
 
     std::cout << "===============================================================================\n";
     std::cout << "All unit tests including E1 concurrency, E2 strict checkpoint validation,\n";

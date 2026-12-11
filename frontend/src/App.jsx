@@ -7,6 +7,7 @@ import {
 import LandingPage from './pages/LandingPage';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
+import E3Search from './components/E3Search';
 
 const REALISTIC_LOG_TEMPLATES = [
   { sev: 'ERROR', src: 'kernel/disk', msg: 'disk controller timeout failure on channel 0' },
@@ -22,7 +23,7 @@ const REALISTIC_LOG_TEMPLATES = [
 export default function App() {
   const getInitialRoute = () => {
     const hash = window.location.hash.replace('#', '').toLowerCase();
-    if (hash === 'simulator' || hash === 'dashboard' || hash === 'app') return 'simulator';
+    if (hash === 'simulator' || hash === 'dashboard' || hash === 'app' || hash === 'e3') return 'simulator';
     if (hash === 'login') return 'login';
     if (hash === 'register') return 'register';
     return 'landing';
@@ -38,13 +39,17 @@ export default function App() {
 
   useEffect(() => {
     const handleHashChange = () => {
+      const hash = window.location.hash.replace('#', '').toLowerCase();
       setCurrentRoute(getInitialRoute());
+      if (hash === 'e3') setActiveTab('E3');
     };
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  const [activeTab, setActiveTab] = useState('E1'); // 'E1' | 'E2' | 'E3'
+  const [activeTab, setActiveTab] = useState(() =>
+    window.location.hash.replace('#', '').toLowerCase() === 'e3' ? 'E3' : 'E1'
+  ); // 'E1' | 'E2' | 'E3'
   const [isDarkMode, setIsDarkMode] = useState(false); // Default to clean Light Theme
 
   // Input Controls — Supports 2 to 50 concurrent producers!
@@ -434,11 +439,24 @@ export default function App() {
               <BookOpen className="w-3.5 h-3.5" />
               <span>E2 Index</span>
             </button>
+
+            <button
+              onClick={() => setActiveTab('E3')}
+              className={`flex items-center gap-1.5 px-4 py-1 rounded-full font-medium transition-all ${
+                activeTab === 'E3'
+                  ? 'bg-[#262624] text-[#FAF9F6] shadow-xs'
+                  : 'text-[#706D67] hover:text-[#262624]'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>E3 Search</span>
+            </button>
           </div>
         </div>
       </header>
 
-      {/* Main Interactive Controls Strip (Inputs & Presets) */}
+      {/* Main Interactive Controls Strip (Inputs & Presets for E1/E2) */}
+      {(activeTab === 'E1' || activeTab === 'E2') && (
       <section className="bg-[#F2EFE7]/80 border-b border-[#E5E0D8] px-6 py-3">
         <div className="max-w-[1700px] mx-auto flex flex-wrap items-center justify-between gap-4">
 
@@ -563,6 +581,7 @@ export default function App() {
 
         </div>
       </section>
+      )}
 
       {/* Main Content Area */}
       <main className="flex-1 p-6 max-w-[1700px] mx-auto w-full flex flex-col gap-6">
@@ -1080,6 +1099,8 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {activeTab === 'E3' && <E3Search />}
 
       </main>
 
