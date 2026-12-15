@@ -1728,18 +1728,76 @@ static void test_e3_e4_offline_validation_and_http() {
         std::string decoded;
         TEST_CHECK(url_decode("disk%20error+test%2F1", decoded) && decoded == "disk error test/1");
         TEST_CHECK(!url_decode("bad%2", decoded));
+        TEST_CHECK(!url_decode("bad%ZZ", decoded));
+        TEST_CHECK(!url_decode("bad%00", decoded));
 
+        // Request-line & HTTP version validation (400 malformed vs 505 unsupported)
+        TEST_CHECK(handle_http_request("").status == 400);
+        TEST_CHECK(handle_http_request("GET /search\r\nHost: localhost\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search HTTP/1.1 extra\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search BADVER\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search HTTP/1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search http/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search HTTP/1.10\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search HTTP/2.0\r\n\r\n").status == 505);
+        TEST_CHECK(handle_http_request("GET /search HTTP/3.0\r\n\r\n").status == 505);
+        TEST_CHECK(handle_http_request("GET /search HTTP/0.9\r\n\r\n").status == 505);
+        TEST_CHECK(handle_http_request("GET /search?q= HTTP/1.0\r\n\r\n").status == 200);
+
+        // Request-target validation (origin-form only; reject fragments, absolute-form, asterisk, authority, double-slash)
+        TEST_CHECK(handle_http_request("GET relative HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=test#section HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search#frag HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET http://127.0.0.1:18080/search?q=test HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET * HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET 127.0.0.1:18080 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET //search?q=test HTTP/1.1\r\n\r\n").status == 400);
+
+        // Method & route validation
         TEST_CHECK(handle_http_request("OPTIONS /search HTTP/1.1\r\n\r\n").status == 204);
         TEST_CHECK(handle_http_request("POST /search HTTP/1.1\r\n\r\n").status == 405);
+        TEST_CHECK(handle_http_request("PUT /search HTTP/1.1\r\n\r\n").status == 405);
+        TEST_CHECK(handle_http_request("DELETE /search HTTP/1.1\r\n\r\n").status == 405);
+        TEST_CHECK(handle_http_request("HEAD /search HTTP/1.1\r\n\r\n").status == 405);
         TEST_CHECK(handle_http_request("GET /unknown HTTP/1.1\r\n\r\n").status == 404);
+
+        // Percent-encoding, duplicate, empty-key, and unknown query parameters
+        TEST_CHECK(handle_http_request("GET /search?q=bad%ZZ HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=bad%00 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?=bar HTTP/1.1\r\n\r\n").status == 400);
+
+        HttpResponse dup_q = handle_http_request("GET /search?q=a&q=b HTTP/1.1\r\n\r\n");
+        TEST_CHECK(dup_q.status == 400 && dup_q.body.find("duplicate") != std::string::npos);
+        TEST_CHECK(handle_http_request("GET /search?limit=10&limit=20 HTTP/1.1\r\n\r\n").status == 400);
+
+        HttpResponse unk_q = handle_http_request("GET /search?foo=bar HTTP/1.1\r\n\r\n");
+        TEST_CHECK(unk_q.status == 400 && unk_q.body.find("unknown") != std::string::npos);
+
+        // Strict numeric, mode, and delegated E3 filter validation
         TEST_CHECK(handle_http_request("GET /search?q=err&from=notanumber HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&from=%2010 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&from=%2B10 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&from=-1 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&to=-1 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&offset=-1 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&limit=-1 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&limit=99999999999999999999 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&from=200&to=100 HTTP/1.1\r\n\r\n").status == 400);
         TEST_CHECK(handle_http_request("GET /search?q=err&mode=xor HTTP/1.1\r\n\r\n").status == 400);
         TEST_CHECK(handle_http_request("GET /search?q=err&severity=INVALID HTTP/1.1\r\n\r\n").status == 400);
-        TEST_CHECK(handle_http_request("GET /search?q=err&limit=-1 HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&source=/comp HTTP/1.1\r\n\r\n").status == 400);
+        TEST_CHECK(handle_http_request("GET /search?q=err&source=Android/A&component=B HTTP/1.1\r\n\r\n").status == 400);
 
-        HttpResponse empty_q = handle_http_request("GET /search?q= HTTP/1.1\r\n\r\n");
+        // Missing or empty optional parameters & empty mode defaulting to AND
+        HttpResponse bare_search = handle_http_request("GET /search HTTP/1.1\r\n\r\n");
+        TEST_CHECK(bare_search.status == 200);
+        TEST_CHECK(bare_search.body.find("\"count\":0") != std::string::npos);
+        TEST_CHECK(bare_search.body.find("\"mode\":\"and\"") != std::string::npos);
+
+        HttpResponse empty_q = handle_http_request("GET /search?q=&from=&to=&limit=&offset=&mode= HTTP/1.1\r\n\r\n");
         TEST_CHECK(empty_q.status == 200);
         TEST_CHECK(empty_q.body.find("\"count\":0") != std::string::npos);
+        TEST_CHECK(empty_q.body.find("\"mode\":\"and\"") != std::string::npos);
     }
     std::cout << "  [PASS] E4 HTTP validation, URL decoding, JSON escaping, and status codes\n";
     std::cout << ">>> All E3/E4 Offline Validation & HTTP Tests PASSED!\n\n";

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -36,12 +37,33 @@ int hex_value(char c) {
     return -1;
 }
 
+bool is_valid_http_version_syntax(const std::string& version) {
+    return version.size() == 8 &&
+           version.compare(0, 5, "HTTP/") == 0 &&
+           std::isdigit(static_cast<unsigned char>(version[5])) &&
+           version[6] == '.' &&
+           std::isdigit(static_cast<unsigned char>(version[7]));
+}
+
+bool is_valid_origin_target(const std::string& target) {
+    if (target.empty() || target[0] != '/') return false;
+    if (target.size() >= 2 && target[1] == '/') return false;
+    if (target.find('#') != std::string::npos) return false;
+    for (unsigned char c : target) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
+}
+
 bool parse_int64_strict(const std::string& s, std::int64_t& out) {
     if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
     try {
         std::size_t idx = 0;
         long long v = std::stoll(s, &idx);
-        if (idx != s.size()) return false;
+        if (idx != s.size() || v < 0) return false;
         out = static_cast<std::int64_t>(v);
         return true;
     } catch (...) {
@@ -198,7 +220,9 @@ bool url_decode(const std::string& in, std::string& out) {
             const int hi = hex_value(in[i + 1]);
             const int lo = hex_value(in[i + 2]);
             if (hi < 0 || lo < 0) return false;
-            out.push_back(static_cast<char>((hi << 4) | lo));
+            const char decoded_ch = static_cast<char>((hi << 4) | lo);
+            if (decoded_ch == '\0') return false;
+            out.push_back(decoded_ch);
             i += 2;
         } else {
             out.push_back(in[i]);
@@ -208,20 +232,47 @@ bool url_decode(const std::string& in, std::string& out) {
 }
 
 HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPool* pool) {
-    std::istringstream in(raw_request);
-    std::string method, target, version;
-    if (!(in >> method >> target >> version)) {
+    const auto line_end = raw_request.find('\n');
+    std::string request_line = (line_end == std::string::npos)
+        ? raw_request
+        : raw_request.substr(0, line_end);
+    if (!request_line.empty() && request_line.back() == '\r') {
+        request_line.pop_back();
+    }
+
+    std::istringstream in(request_line);
+    std::string method, target, version, extra;
+    if (!(in >> method >> target >> version) || (in >> extra)) {
         return HttpResponse{400, "Bad Request", "application/json",
                             "{\"error\":\"malformed HTTP request line\"}"};
     }
 
+    if (!is_valid_http_version_syntax(version)) {
+        return HttpResponse{400, "Bad Request", "application/json",
+                            "{\"error\":\"malformed HTTP version\"}"};
+    }
+
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return HttpResponse{505, "HTTP Version Not Supported", "application/json",
+                            "{\"error\":\"HTTP version not supported; use HTTP/1.0 or HTTP/1.1\"}"};
+    }
+
     if (method == "OPTIONS") {
+        if (target != "*" && !is_valid_origin_target(target)) {
+            return HttpResponse{400, "Bad Request", "application/json",
+                                "{\"error\":\"invalid request target; expected origin-form path starting with '/'\"}"};
+        }
         return HttpResponse{204, "No Content", "application/json", ""};
     }
 
     if (method != "GET") {
         return HttpResponse{405, "Method Not Allowed", "application/json",
                             "{\"error\":\"method not allowed; use GET\"}"};
+    }
+
+    if (!is_valid_origin_target(target)) {
+        return HttpResponse{400, "Bad Request", "application/json",
+                            "{\"error\":\"invalid request target; expected origin-form path starting with '/' without fragments\"}"};
     }
 
     const auto qpos = target.find('?');
@@ -275,57 +326,75 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
 
     Query q;
     if (!query_str.empty()) {
-        std::istringstream ps(query_str);
-        std::string part;
-        while (std::getline(ps, part, '&')) {
-            if (part.empty()) continue;
-            const auto eq = part.find('=');
-            const std::string raw_k = (eq == std::string::npos) ? part : part.substr(0, eq);
-            const std::string raw_v = (eq == std::string::npos) ? std::string() : part.substr(eq + 1);
+        std::unordered_set<std::string> seen_params;
+        std::size_t pos = 0;
+        while (pos <= query_str.size()) {
+            const auto amp = query_str.find('&', pos);
+            const std::string part = (amp == std::string::npos)
+                ? query_str.substr(pos)
+                : query_str.substr(pos, amp - pos);
+            if (!part.empty()) {
+                const auto eq = part.find('=');
+                const std::string raw_k = (eq == std::string::npos) ? part : part.substr(0, eq);
+                const std::string raw_v = (eq == std::string::npos) ? std::string() : part.substr(eq + 1);
 
-            std::string k, v;
-            if (!url_decode(raw_k, k) || !url_decode(raw_v, v)) {
-                return HttpResponse{400, "Bad Request", "application/json",
-                                    "{\"error\":\"invalid percent-encoding in query parameter\"}"};
-            }
+                std::string k, v;
+                if (!url_decode(raw_k, k) || !url_decode(raw_v, v)) {
+                    return HttpResponse{400, "Bad Request", "application/json",
+                                        "{\"error\":\"invalid percent-encoding in query parameter\"}"};
+                }
+                if (k.empty()) {
+                    return HttpResponse{400, "Bad Request", "application/json",
+                                        "{\"error\":\"empty query parameter name\"}"};
+                }
+                if (!seen_params.insert(k).second) {
+                    return HttpResponse{400, "Bad Request", "application/json",
+                                        "{\"error\":\"duplicate query parameter: '" + json_escape(k) + "'\"}"};
+                }
 
-            if (k == "q") {
-                q.term = v;
-            } else if (k == "severity") {
-                q.severity = v;
-            } else if (k == "source") {
-                q.source = v;
-            } else if (k == "component") {
-                q.component = v;
-            } else if (k == "mode") {
-                const std::string m = lower(v);
-                if (m == "and") q.mode = MatchMode::AND;
-                else if (m == "or") q.mode = MatchMode::OR;
-                else {
+                if (k == "q") {
+                    q.term = v;
+                } else if (k == "severity") {
+                    q.severity = v;
+                } else if (k == "source") {
+                    q.source = v;
+                } else if (k == "component") {
+                    q.component = v;
+                } else if (k == "mode") {
+                    const std::string m = lower(v);
+                    if (m.empty() || m == "and") q.mode = MatchMode::AND;
+                    else if (m == "or") q.mode = MatchMode::OR;
+                    else {
+                        return HttpResponse{400, "Bad Request", "application/json",
+                                            "{\"error\":\"invalid mode; expected 'and' or 'or'\"}"};
+                    }
+                } else if (k == "from") {
+                    if (!v.empty() && !parse_int64_strict(v, q.from_ts)) {
+                        return HttpResponse{400, "Bad Request", "application/json",
+                                            "{\"error\":\"invalid 'from' timestamp\"}"};
+                    }
+                } else if (k == "to") {
+                    if (!v.empty() && !parse_int64_strict(v, q.to_ts)) {
+                        return HttpResponse{400, "Bad Request", "application/json",
+                                            "{\"error\":\"invalid 'to' timestamp\"}"};
+                    }
+                } else if (k == "limit") {
+                    if (!v.empty() && !parse_int64_strict(v, q.limit)) {
+                        return HttpResponse{400, "Bad Request", "application/json",
+                                            "{\"error\":\"invalid 'limit' parameter\"}"};
+                    }
+                } else if (k == "offset") {
+                    if (!v.empty() && !parse_int64_strict(v, q.offset)) {
+                        return HttpResponse{400, "Bad Request", "application/json",
+                                            "{\"error\":\"invalid 'offset' parameter\"}"};
+                    }
+                } else {
                     return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid mode; expected 'and' or 'or'\"}"};
-                }
-            } else if (k == "from") {
-                if (!v.empty() && !parse_int64_strict(v, q.from_ts)) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid 'from' timestamp\"}"};
-                }
-            } else if (k == "to") {
-                if (!v.empty() && !parse_int64_strict(v, q.to_ts)) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid 'to' timestamp\"}"};
-                }
-            } else if (k == "limit") {
-                if (!v.empty() && !parse_int64_strict(v, q.limit)) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid 'limit' parameter\"}"};
-                }
-            } else if (k == "offset") {
-                if (!v.empty() && !parse_int64_strict(v, q.offset)) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid 'offset' parameter\"}"};
+                                        "{\"error\":\"unknown query parameter: '" + json_escape(k) + "'\"}"};
                 }
             }
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
         }
     }
 
