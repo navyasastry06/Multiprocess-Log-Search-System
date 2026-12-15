@@ -167,11 +167,20 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "serve") {
+        std::int64_t port = 0;
         if (argc == 3) {
-            return ls::serve_http(std::stoi(argv[2]));
+            if (!parse_int64_arg(argv[2], port) || port < 1 || port > 65535) {
+                std::cerr << "invalid port (expected 1..65535)\n";
+                return 2;
+            }
+            return ls::serve_http(static_cast<int>(port));
         }
         if (argc >= 5) {
-            return ls::serve_http(log, idx, std::stoi(argv[4]));
+            if (!parse_int64_arg(argv[4], port) || port < 1 || port > 65535) {
+                std::cerr << "invalid port (expected 1..65535)\n";
+                return 2;
+            }
+            return ls::serve_http(log, idx, static_cast<int>(port));
         }
     }
     std::cerr << "invalid command or missing arguments\n";

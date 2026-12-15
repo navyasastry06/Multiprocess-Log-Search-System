@@ -2,8 +2,10 @@
 #include "logsearch/e3_query.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -121,12 +123,8 @@ void close_native_socket(std::intptr_t s) {
         closesocket(static_cast<SOCKET>(s));
     }
 }
-bool ensure_wsa_initialized() {
-    static const bool ok = []() {
-        WSADATA wsa{};
-        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    }();
-    return ok;
+std::string last_socket_error_string() {
+    return "WSA error " + std::to_string(WSAGetLastError());
 }
 #else
 using NativeSocket = int;
@@ -134,19 +132,30 @@ constexpr NativeSocket kInvalidNativeSocket = -1;
 void close_native_socket(std::intptr_t s) {
     if (s >= 0) ::close(static_cast<int>(s));
 }
-bool ensure_wsa_initialized() { return true; }
+std::string last_socket_error_string() {
+    return std::strerror(errno);
+}
 #endif
 
 void send_all_and_close(std::intptr_t raw_sock, const std::string& wire) {
     NativeSocket sock = static_cast<NativeSocket>(raw_sock);
     std::size_t sent = 0;
     while (sent < wire.size()) {
+        const std::size_t remaining = wire.size() - sent;
 #ifdef _WIN32
-        int n = ::send(sock, wire.data() + sent, static_cast<int>(wire.size() - sent), 0);
-#else
-        ssize_t n = ::send(sock, wire.data() + sent, wire.size() - sent, 0);
-#endif
+        const int chunk = static_cast<int>(std::min<std::size_t>(remaining, 65536));
+        int n = ::send(sock, wire.data() + sent, chunk, 0);
         if (n <= 0) break;
+#else
+#ifdef MSG_NOSIGNAL
+        const int send_flags = MSG_NOSIGNAL;
+#else
+        const int send_flags = 0;
+#endif
+        ssize_t n = ::send(sock, wire.data() + sent, remaining, send_flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+#endif
         sent += static_cast<std::size_t>(n);
     }
     close_native_socket(raw_sock);
@@ -352,17 +361,29 @@ HttpServer::~HttpServer() {
 bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
     stop();
     error.clear();
-    pool_ = pool;
-    stopping_.store(false);
 
-    if (!ensure_wsa_initialized()) {
-        error = "WSAStartup failed";
+    if (port < 0 || port > 65535) {
+        error = "invalid port " + std::to_string(port) + " (expected 0..65535)";
         return false;
     }
 
+    pool_ = pool;
+    stopping_.store(false);
+
+#ifdef _WIN32
+    WSADATA wsa{};
+    const int wsa_rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (wsa_rc != 0) {
+        error = "WSAStartup failed with error " + std::to_string(wsa_rc);
+        return false;
+    }
+    wsa_active_ = true;
+#endif
+
     NativeSocket server = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server == kInvalidNativeSocket) {
-        error = "socket creation failed";
+        error = "socket creation failed: " + last_socket_error_string();
+        stop();
         return false;
     }
 
@@ -380,8 +401,9 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
 
     if (::bind(server, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
         ::listen(server, 64) != 0) {
-        error = "bind/listen failed on port " + std::to_string(port);
+        error = "bind/listen failed on port " + std::to_string(port) + ": " + last_socket_error_string();
         close_native_socket(static_cast<std::intptr_t>(server));
+        stop();
         return false;
     }
 
@@ -397,7 +419,7 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
         bound_port_ = port;
     }
 
-    listen_socket_ = static_cast<std::intptr_t>(server);
+    listen_socket_.store(static_cast<std::intptr_t>(server));
     running_.store(true);
 
     workers_.reserve(worker_count_);
@@ -416,12 +438,15 @@ bool HttpServer::start_async(int port, PgConnectionPool* pool, std::string& erro
 
 void HttpServer::run_accept_loop() {
     while (!stopping_.load()) {
-        NativeSocket lsock = static_cast<NativeSocket>(listen_socket_);
+        NativeSocket lsock = static_cast<NativeSocket>(listen_socket_.load());
         if (lsock == kInvalidNativeSocket) break;
 
         NativeSocket client = ::accept(lsock, nullptr, nullptr);
         if (client == kInvalidNativeSocket) {
-            if (stopping_.load()) break;
+            if (stopping_.load() || listen_socket_.load() == -1) break;
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
             continue;
         }
 
@@ -476,28 +501,60 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
     tv.tv_sec = 5;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int no_sigpipe = 1;
+    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
 #endif
 
     std::string req;
     char buf[4096];
     constexpr std::size_t kMaxHeaderBytes = 16384;
+    bool headers_complete = false;
+    bool timed_out = false;
+
     while (req.size() < kMaxHeaderBytes) {
+        const std::size_t to_read = std::min<std::size_t>(sizeof(buf), kMaxHeaderBytes - req.size());
 #ifdef _WIN32
-        int n = ::recv(client, buf, sizeof(buf), 0);
+        int n = ::recv(client, buf, static_cast<int>(to_read), 0);
+        if (n < 0) {
+            if (WSAGetLastError() == WSAETIMEDOUT) timed_out = true;
+            break;
+        }
 #else
-        ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+        ssize_t n = ::recv(client, buf, to_read, 0);
+        if (n < 0) {
+            if (errno == EINTR && !stopping_.load()) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) timed_out = true;
+            break;
+        }
 #endif
-        if (n <= 0) break;
+        if (n == 0) break;
         req.append(buf, static_cast<std::size_t>(n));
         if (req.find("\r\n\r\n") != std::string::npos ||
             req.find("\n\n") != std::string::npos) {
+            headers_complete = true;
             break;
         }
     }
 
     if (req.empty()) {
-        // Client disconnected cleanly before sending a request
+        // Client disconnected cleanly before sending a request (or timed out idle)
         close_native_socket(raw_socket);
+        return;
+    }
+
+    if (timed_out && !headers_complete) {
+        HttpResponse resp{408, "Request Timeout", "application/json",
+                          "{\"error\":\"request timed out before headers completed\"}"};
+        send_all_and_close(raw_socket, format_http_response(resp));
+        return;
+    }
+
+    if (!headers_complete && req.size() >= kMaxHeaderBytes) {
+        HttpResponse resp{431, "Request Header Fields Too Large", "application/json",
+                          "{\"error\":\"request headers exceed maximum allowed size\"}"};
+        send_all_and_close(raw_socket, format_http_response(resp));
         return;
     }
 
@@ -508,14 +565,14 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
 void HttpServer::stop() {
     stopping_.store(true);
 
-    if (listen_socket_ != -1) {
+    const std::intptr_t lsock = listen_socket_.exchange(-1);
+    if (lsock != -1) {
 #ifdef _WIN32
-        ::shutdown(static_cast<SOCKET>(listen_socket_), SD_BOTH);
+        ::shutdown(static_cast<SOCKET>(lsock), SD_BOTH);
 #else
-        ::shutdown(static_cast<int>(listen_socket_), SHUT_RDWR);
+        ::shutdown(static_cast<int>(lsock), SHUT_RDWR);
 #endif
-        close_native_socket(listen_socket_);
-        listen_socket_ = -1;
+        close_native_socket(lsock);
     }
 
     if (accept_thread_.joinable()) {
@@ -536,7 +593,15 @@ void HttpServer::stop() {
         }
     }
 
+    bound_port_ = 0;
     running_.store(false);
+
+#ifdef _WIN32
+    if (wsa_active_) {
+        WSACleanup();
+        wsa_active_ = false;
+    }
+#endif
 }
 
 int serve_http(int port, PgConnectionPool* pool) {

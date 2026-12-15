@@ -1623,6 +1623,58 @@ static void test_e3_e4_offline_validation_and_http() {
             else TEST_CHECK(responses[i].find("503 Service Unavailable") != std::string::npos);
         }
         srv.stop();
+        TEST_CHECK(!srv.is_running());
+        TEST_CHECK(srv.bound_port() == 0);
+
+        // Phase 2: Invalid port rejection, server restart, and oversized header handling
+        TEST_CHECK(!srv.start(-1, &bad_pool, srv_err) && !srv_err.empty());
+        TEST_CHECK(!srv.is_running() && srv.bound_port() == 0);
+        TEST_CHECK(!srv.start(70000, &bad_pool, srv_err) && !srv_err.empty());
+        TEST_CHECK(!srv.is_running() && srv.bound_port() == 0);
+
+        TEST_CHECK(srv.start_async(0, &bad_pool, srv_err));
+        const int restarted_port = srv.bound_port();
+        TEST_CHECK(srv.is_running() && restarted_port > 0);
+
+        auto send_raw_to_port = [](int target_port, const std::string& payload) -> std::string {
+#ifdef _WIN32
+            WSADATA wsa{};
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+            SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+            TEST_CHECK(s != INVALID_SOCKET);
+#else
+            int s = ::socket(AF_INET, SOCK_STREAM, 0);
+            TEST_CHECK(s >= 0);
+#endif
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<unsigned short>(target_port));
+            TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            ::send(s, payload.data(), static_cast<int>(payload.size()), 0);
+            std::string resp;
+            char buf[4096];
+            for (;;) {
+                int n = ::recv(s, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<std::size_t>(n));
+            }
+#ifdef _WIN32
+            closesocket(s);
+            WSACleanup();
+#else
+            ::close(s);
+#endif
+            return resp;
+        };
+
+        const std::string oversized_req = "GET /search?q=" + std::string(17000, 'a') + " HTTP/1.1\r\n\r\n";
+        const std::string oversized_resp = send_raw_to_port(restarted_port, oversized_req);
+        TEST_CHECK(oversized_resp.find("431 Request Header Fields Too Large") != std::string::npos);
+
+        srv.stop();
+        TEST_CHECK(!srv.is_running());
+        TEST_CHECK(srv.bound_port() == 0);
     }
     std::cout << "  [PASS] DB failure (500/503), concurrent E4 worker pool, and client disconnect verified\n";
 

@@ -65,8 +65,11 @@ private:
     std::size_t max_pending_;
     PgConnectionPool* pool_ = nullptr;
 
-    std::intptr_t listen_socket_ = -1;
+    std::atomic<std::intptr_t> listen_socket_{-1};
     int bound_port_ = 0;
+#ifdef _WIN32
+    bool wsa_active_ = false;
+#endif
 
     std::atomic<bool> stopping_{false};
     std::atomic<bool> running_{false};
