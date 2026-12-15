@@ -36,7 +36,9 @@ HttpResponse handle_http_request(const std::string& raw_request,
 /// from PgConnectionPool and never shares a PGconn across threads.
 class HttpServer {
 public:
-    HttpServer(std::size_t worker_count = 8, std::size_t max_pending = 64);
+    HttpServer(std::size_t worker_count = 8,
+               std::size_t max_pending = 64,
+               int io_timeout_ms = 5000);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -54,19 +56,22 @@ public:
     /// Signals shutdown, unblocks accept(), joins all workers, and closes sockets.
     void stop();
 
-    int bound_port() const { return bound_port_; }
+    int bound_port() const { return bound_port_.load(); }
     bool is_running() const { return running_.load(); }
 
 private:
+    bool start_locked(int port, PgConnectionPool* pool, std::string& error);
+    void stop_locked();
     void worker_loop();
     void handle_client(std::intptr_t raw_socket);
 
     std::size_t worker_count_;
     std::size_t max_pending_;
+    int io_timeout_ms_;
     PgConnectionPool* pool_ = nullptr;
 
     std::atomic<std::intptr_t> listen_socket_{-1};
-    int bound_port_ = 0;
+    std::atomic<int> bound_port_{0};
 #ifdef _WIN32
     bool wsa_active_ = false;
 #endif
@@ -74,6 +79,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<bool> running_{false};
 
+    std::mutex lifecycle_mutex_;
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::intptr_t> pending_sockets_;

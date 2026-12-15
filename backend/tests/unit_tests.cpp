@@ -7,12 +7,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1556,6 +1558,102 @@ static void test_e3_e4_offline_validation_and_http() {
         HttpResponse hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
         TEST_CHECK(hs.status == 503);
 
+        // Phase 4: DB configuration errors (invalid DB_PORT / DB_CONNECT_TIMEOUT / DB_SSLMODE)
+        // must surface as 500 on /search (not 400) and 503 on /health + /sources
+        {
+            struct ScopedEnvGuard {
+                std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
+                void set(const char* name, const char* value) {
+                    bool existed = false;
+                    std::string prev;
+                    for (const auto& entry : saved) {
+                        if (entry.first == name) {
+                            existed = true;
+                            break;
+                        }
+                    }
+                    if (!existed) {
+                        const char* cur = std::getenv(name);
+                        saved.push_back({name, {cur != nullptr, cur ? std::string(cur) : std::string()}});
+                    }
+                    (void)prev;
+#ifdef _WIN32
+                    _putenv_s(name, value ? value : "");
+#else
+                    if (value) setenv(name, value, 1);
+                    else unsetenv(name);
+#endif
+                }
+                ~ScopedEnvGuard() {
+                    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+#ifdef _WIN32
+                        _putenv_s(it->first.c_str(), it->second.first ? it->second.second.c_str() : "");
+#else
+                        if (it->second.first) setenv(it->first.c_str(), it->second.second.c_str(), 1);
+                        else unsetenv(it->first.c_str());
+#endif
+                    }
+                }
+            } env_guard;
+
+            env_guard.set("DB_HOST", "127.0.0.1");
+            env_guard.set("DB_NAME", "postgres");
+            env_guard.set("DB_USER", "postgres");
+            env_guard.set("DB_PASSWORD", "test_only");
+
+            const std::vector<std::pair<const char*, const char*>> bad_db_settings = {
+                {"DB_PORT", "99999"},
+                {"DB_CONNECT_TIMEOUT", "999"},
+                {"DB_SSLMODE", "bogus_mode"}
+            };
+            for (const auto& kv : bad_db_settings) {
+                env_guard.set("DB_PORT", "5432");
+                env_guard.set("DB_CONNECT_TIMEOUT", "10");
+                env_guard.set("DB_SSLMODE", "require");
+                env_guard.set(kv.first, kv.second);
+
+                PgConnectionPool cfg_err_pool(1);
+                HttpResponse r_search = handle_http_request(
+                    "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                TEST_CHECK(r_search.status == 500);
+                TEST_CHECK(r_search.body.find("\"error\"") != std::string::npos);
+
+                HttpResponse r_health = handle_http_request(
+                    "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                TEST_CHECK(r_health.status == 503);
+                TEST_CHECK(r_health.body.find("\"e3_ready\":false") != std::string::npos);
+
+                HttpResponse r_sources = handle_http_request(
+                    "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                TEST_CHECK(r_sources.status == 503);
+            }
+        }
+
+        // Phase 4: E3 delegation offline verification (punctuation-only, parameter forwarding,
+        // matching source/component, and filter-only DB path)
+        {
+            HttpResponse punct_q = handle_http_request(
+                "GET /search?q=!!!%20---&severity=WARNING&source=Android%2FWindowManager&component=WindowManager&from=100&to=500&mode=or&limit=15&offset=5 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                &bad_pool);
+            TEST_CHECK(punct_q.status == 200);
+            TEST_CHECK(punct_q.body.find("\"count\":0") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"tokens\":[]") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"mode\":\"or\"") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"severity\":\"WARN\"") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"source\":\"Android\"") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"component\":\"WindowManager\"") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"from_ts\":100") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"to_ts\":500") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"limit\":15") != std::string::npos);
+            TEST_CHECK(punct_q.body.find("\"offset\":5") != std::string::npos);
+
+            // Filter-only query delegates to E3's DB path (fails with 500 against bad_pool, not short-circuited)
+            HttpResponse filter_only = handle_http_request(
+                "GET /search?severity=ERROR&from=100&to=500&limit=10&offset=5 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                &bad_pool);
+            TEST_CHECK(filter_only.status == 500);
+        }
+
         // E4 concurrent HttpServer worker pool offline test (including client early disconnect)
         HttpServer srv(4, 16);
         std::string srv_err;
@@ -1672,6 +1770,84 @@ static void test_e3_e4_offline_validation_and_http() {
         const std::string oversized_resp = send_raw_to_port(restarted_port, oversized_req);
         TEST_CHECK(oversized_resp.find("431 Request Header Fields Too Large") != std::string::npos);
 
+        // Phase 5: TCP wire-level verification for CORS, headers, 204 framing, Allow on 405,
+        // exact Content-Length, JSON escaping, and finite numeric fields across statuses
+        auto check_wire_response = [&](const std::string& raw_req,
+                                       const std::string& expected_status,
+                                       bool expect_no_content) -> std::string {
+            const std::string raw = send_raw_to_port(restarted_port, raw_req);
+            const auto sep = raw.find("\r\n\r\n");
+            TEST_CHECK(sep != std::string::npos);
+            const std::string head = raw.substr(0, sep);
+            const std::string head_lines = head + "\r\n";
+            const std::string body = raw.substr(sep + 4);
+
+            TEST_CHECK(head.find("HTTP/1.1 " + expected_status) == 0);
+            TEST_CHECK(head_lines.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+            TEST_CHECK(head_lines.find("Access-Control-Allow-Methods: GET, OPTIONS\r\n") != std::string::npos);
+            TEST_CHECK(head_lines.find("Access-Control-Allow-Headers: Content-Type, Accept\r\n") != std::string::npos);
+            TEST_CHECK(head_lines.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
+            TEST_CHECK(head_lines.find("Cache-Control: no-store\r\n") != std::string::npos);
+            TEST_CHECK(head_lines.find("Connection: close\r\n") != std::string::npos);
+
+            if (expect_no_content) {
+                TEST_CHECK(body.empty());
+                TEST_CHECK(head_lines.find("Content-Type:") == std::string::npos);
+                TEST_CHECK(head_lines.find("Content-Length:") == std::string::npos);
+            } else {
+                TEST_CHECK(head_lines.find("Content-Type: application/json; charset=utf-8\r\n") != std::string::npos);
+                const std::string cl_prefix = "Content-Length: ";
+                const auto cl_pos = head_lines.find(cl_prefix);
+                TEST_CHECK(cl_pos != std::string::npos);
+                const auto cl_end = head_lines.find("\r\n", cl_pos);
+                const std::string cl_val = head_lines.substr(cl_pos + cl_prefix.size(), cl_end - (cl_pos + cl_prefix.size()));
+                TEST_CHECK(std::stoull(cl_val) == body.size());
+            }
+            return head + "\r\n\r\n" + body;
+        };
+
+        // 204 OPTIONS preflight
+        check_wire_response("OPTIONS /search HTTP/1.1\r\nHost: localhost\r\n\r\n", "204 No Content", true);
+
+        // 405 Method Not Allowed includes Allow: GET, OPTIONS
+        const std::string r405 = check_wire_response(
+            "POST /search HTTP/1.1\r\nHost: localhost\r\n\r\n", "405 Method Not Allowed", false);
+        TEST_CHECK(r405.find("Allow: GET, OPTIONS\r\n") != std::string::npos);
+        TEST_CHECK(r405.find("{\"error\":") != std::string::npos);
+
+        // 400 Bad Request (including escaped quote/backslash in error message)
+        const std::string r400 = check_wire_response(
+            "GET /search?foo%22bar=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", "400 Bad Request", false);
+        TEST_CHECK(r400.find("unknown query parameter: 'foo\\\"bar'") != std::string::npos);
+
+        // 404 Not Found
+        const std::string r404 = check_wire_response(
+            "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n", "404 Not Found", false);
+        TEST_CHECK(r404.find("{\"error\":") != std::string::npos);
+
+        // 500 Internal Server Error on /search DB failure
+        const std::string r500 = check_wire_response(
+            "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", "500 Internal Server Error", false);
+        TEST_CHECK(r500.find("{\"error\":") != std::string::npos);
+
+        // 503 Service Unavailable on /health and /sources DB failure
+        const std::string r503_h = check_wire_response(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
+        TEST_CHECK(r503_h.find("\"status\":\"unavailable\"") != std::string::npos);
+        TEST_CHECK(r503_h.find("\"e3_ready\":false") != std::string::npos);
+
+        const std::string r503_s = check_wire_response(
+            "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
+        TEST_CHECK(r503_s.find("{\"error\":") != std::string::npos);
+
+        // 200 OK JSON escaping + finite numeric fields over TCP
+        const std::string r200 = check_wire_response(
+            "GET /search?q=%22%5C%09%21 HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK", false);
+        TEST_CHECK(r200.find("\"term\":\"\\\"\\\\\\t!\"") != std::string::npos);
+        TEST_CHECK(r200.find("\"tokens\":[]") != std::string::npos);
+        TEST_CHECK(r200.find("\"latency_ms\":") != std::string::npos);
+        TEST_CHECK(r200.find("nan") == std::string::npos && r200.find("inf") == std::string::npos);
+
         srv.stop();
         TEST_CHECK(!srv.is_running());
         TEST_CHECK(srv.bound_port() == 0);
@@ -1724,7 +1900,7 @@ static void test_e3_e4_offline_validation_and_http() {
 
     // 6. E4 HTTP parsing, URL decoding, JSON escaping, and status codes
     {
-        TEST_CHECK(json_escape("a\"b\\c\nd\te\x01") == "a\\\"b\\\\c\\nd\\te\\u0001");
+        TEST_CHECK(json_escape("a\"b\\c\b\f\nd\re\t\x01\x1f") == "a\\\"b\\\\c\\b\\f\\nd\\re\\t\\u0001\\u001f");
         std::string decoded;
         TEST_CHECK(url_decode("disk%20error+test%2F1", decoded) && decoded == "disk error test/1");
         TEST_CHECK(!url_decode("bad%2", decoded));
@@ -1801,6 +1977,358 @@ static void test_e3_e4_offline_validation_and_http() {
     }
     std::cout << "  [PASS] E4 HTTP validation, URL decoding, JSON escaping, and status codes\n";
     std::cout << ">>> All E3/E4 Offline Validation & HTTP Tests PASSED!\n\n";
+}
+
+// -----------------------------------------------------------------------------
+// Phase 6 Test Suite: Concurrency, Overload Protection, Shutdown & Pool Contention
+// -----------------------------------------------------------------------------
+static void test_phase6_concurrency_and_reliability() {
+    using namespace ls;
+    std::cout << ">>> Running Phase 6 Concurrency, Overload & Reliability Test Suite...\n";
+
+    struct ScopedWsa {
+#ifdef _WIN32
+        ScopedWsa() {
+            WSADATA wsa{};
+            TEST_CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        }
+        ~ScopedWsa() { WSACleanup(); }
+#endif
+    } wsa_guard;
+
+    auto connect_loopback = [](int port) -> std::intptr_t {
+#ifdef _WIN32
+        SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+        TEST_CHECK(s != INVALID_SOCKET);
+#else
+        int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        TEST_CHECK(s >= 0);
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<unsigned short>(port));
+        TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        return static_cast<std::intptr_t>(s);
+    };
+
+    auto close_sock = [](std::intptr_t raw) {
+#ifdef _WIN32
+        closesocket(static_cast<SOCKET>(raw));
+#else
+        ::close(static_cast<int>(raw));
+#endif
+    };
+
+    auto send_str = [](std::intptr_t raw, const std::string& data) {
+        std::size_t off = 0;
+        while (off < data.size()) {
+#ifdef _WIN32
+            int n = ::send(static_cast<SOCKET>(raw), data.data() + off,
+                           static_cast<int>(data.size() - off), 0);
+#else
+            ssize_t n = ::send(static_cast<int>(raw), data.data() + off, data.size() - off, 0);
+#endif
+            TEST_CHECK(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+    };
+
+    auto recv_all_and_close = [&](std::intptr_t raw) -> std::string {
+        std::string resp;
+        char buf[4096];
+        for (;;) {
+#ifdef _WIN32
+            int n = ::recv(static_cast<SOCKET>(raw), buf, sizeof(buf), 0);
+#else
+            ssize_t n = ::recv(static_cast<int>(raw), buf, sizeof(buf), 0);
+#endif
+            if (n <= 0) break;
+            resp.append(buf, static_cast<std::size_t>(n));
+        }
+        close_sock(raw);
+        return resp;
+    };
+
+    auto exchange_once = [&](int port, const std::string& payload) -> std::string {
+        std::intptr_t s = connect_loopback(port);
+        send_str(s, payload);
+        return recv_all_and_close(s);
+    };
+
+    auto verify_http_wire = [](const std::string& raw, const std::string& expected_status) {
+        const auto sep = raw.find("\r\n\r\n");
+        TEST_CHECK(sep != std::string::npos);
+        const std::string head = raw.substr(0, sep);
+        const std::string head_lines = head + "\r\n";
+        const std::string body = raw.substr(sep + 4);
+        TEST_CHECK(head.find("HTTP/1.1 " + expected_status) == 0);
+        TEST_CHECK(head_lines.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+        TEST_CHECK(head_lines.find("Cache-Control: no-store\r\n") != std::string::npos);
+        if (expected_status.rfind("204 ", 0) == 0) {
+            TEST_CHECK(body.empty());
+        } else {
+            TEST_CHECK(head_lines.find("Content-Type: application/json; charset=utf-8\r\n") != std::string::npos);
+            const auto cl_pos = head_lines.find("Content-Length: ");
+            TEST_CHECK(cl_pos != std::string::npos);
+            const auto cl_end = head_lines.find("\r\n", cl_pos);
+            const std::string cl_val = head_lines.substr(cl_pos + 16, cl_end - (cl_pos + 16));
+            TEST_CHECK(std::stoull(cl_val) == body.size());
+        }
+    };
+
+    PgConnectionPool bad_pool(2);
+    DbConfig bad_cfg;
+    bad_cfg.host = "127.0.0.1";
+    bad_cfg.port = "1";
+    bad_cfg.dbname = "postgres";
+    bad_cfg.user = "postgres";
+    bad_cfg.password = "wrong";
+    bad_cfg.sslmode = "disable";
+    bad_cfg.connect_timeout = "1";
+    bad_pool.configure(bad_cfg);
+
+    // A. Queue saturation (503 Retry-After: 1) and recovery using HttpServer(1, 1, 2000)
+    {
+        HttpServer sat_srv(1, 1, 2000);
+        std::string err;
+        TEST_CHECK(sat_srv.start_async(0, &bad_pool, err));
+        const int port = sat_srv.bound_port();
+        TEST_CHECK(port > 0);
+
+        struct SocketCleanup {
+            std::vector<std::intptr_t> fds;
+            void (*closer)(std::intptr_t);
+            ~SocketCleanup() {
+                for (auto fd : fds) {
+                    if (fd != -1) closer(fd);
+                }
+            }
+        } cleanup{{}, close_sock};
+
+        // Occupy the single worker with a partial HTTP header
+        std::intptr_t s1 = connect_loopback(port);
+        cleanup.fds.push_back(s1);
+        send_str(s1, "GET /search?q=!!! HTTP/1.1\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        // Occupy the single pending queue slot (max_pending = 1)
+        std::intptr_t s2 = connect_loopback(port);
+        cleanup.fds.push_back(s2);
+        send_str(s2, "GET /search?q=!!! HTTP/1.1\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // Overflow requests must receive 503 with Retry-After: 1
+        for (int i = 0; i < 4; ++i) {
+            std::string busy = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            verify_http_wire(busy, "503 Service Unavailable");
+            TEST_CHECK(busy.find("Retry-After: 1\r\n") != std::string::npos);
+            TEST_CHECK(busy.find("server busy; pending request queue full") != std::string::npos);
+        }
+
+        // Complete the two stalled partial requests and verify they finish cleanly
+        send_str(s1, "Host: localhost\r\n\r\n");
+        send_str(s2, "Host: localhost\r\n\r\n");
+        verify_http_wire(recv_all_and_close(s1), "200 OK");
+        cleanup.fds[0] = -1;
+        verify_http_wire(recv_all_and_close(s2), "200 OK");
+        cleanup.fds[1] = -1;
+
+        // Server recovers and serves subsequent valid requests
+        std::string recovered = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        verify_http_wire(recovered, "200 OK");
+
+        sat_srv.stop();
+        TEST_CHECK(!sat_srv.is_running() && sat_srv.bound_port() == 0);
+        std::cout << "  [PASS] A. Queue saturation (503 Retry-After: 1) and post-overload recovery verified\n";
+    }
+
+    // B. Slow-client timeout (408 Request Timeout) using HttpServer(2, 8, 80)
+    {
+        HttpServer slow_srv(2, 8, 80);
+        std::string err;
+        TEST_CHECK(slow_srv.start_async(0, &bad_pool, err));
+        const int port = slow_srv.bound_port();
+
+        std::intptr_t s_slow = connect_loopback(port);
+        send_str(s_slow, "GET /search?q=slow HTTP/1.1\r\n");
+        std::string r_timeout = recv_all_and_close(s_slow);
+        verify_http_wire(r_timeout, "408 Request Timeout");
+        TEST_CHECK(r_timeout.find("request timed out before headers completed") != std::string::npos);
+
+        // Worker returns to pool and continues serving
+        std::string r_ok = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        verify_http_wire(r_ok, "200 OK");
+
+        slow_srv.stop();
+        std::cout << "  [PASS] B. Slow-client timeout (408 Request Timeout) and worker recovery verified\n";
+    }
+
+    // C. High-concurrency burst (25 concurrent TCP clients against 8-worker server)
+    {
+        HttpServer burst_srv(8, 64, 5000);
+        std::string err;
+        TEST_CHECK(burst_srv.start_async(0, &bad_pool, err));
+        const int port = burst_srv.bound_port();
+
+        constexpr int kClients = 25;
+        std::mutex gate_m;
+        std::condition_variable gate_cv;
+        bool go = false;
+        std::vector<std::string> resps(kClients);
+        std::vector<std::string> expected(kClients);
+        std::vector<std::thread> threads;
+        threads.reserve(kClients);
+
+        for (int i = 0; i < kClients; ++i) {
+            std::string req;
+            if (i % 5 == 0) {
+                req = "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                expected[i] = "200 OK";
+            } else if (i % 5 == 1) {
+                req = "GET /search?q=err&mode=xor HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                expected[i] = "400 Bad Request";
+            } else if (i % 5 == 2) {
+                req = "OPTIONS /search HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                expected[i] = "204 No Content";
+            } else if (i % 5 == 3) {
+                req = "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                expected[i] = "500 Internal Server Error";
+            } else {
+                req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                expected[i] = "503 Service Unavailable";
+            }
+            threads.emplace_back([&, i, req]() {
+                {
+                    std::unique_lock<std::mutex> lk(gate_m);
+                    gate_cv.wait(lk, [&]() { return go; });
+                }
+                resps[i] = exchange_once(port, req);
+            });
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(gate_m);
+            go = true;
+        }
+        gate_cv.notify_all();
+        for (auto& t : threads) t.join();
+
+        for (int i = 0; i < kClients; ++i) {
+            verify_http_wire(resps[i], expected[i]);
+        }
+
+        // Server remains operational after burst
+        verify_http_wire(exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n"), "200 OK");
+        burst_srv.stop();
+        std::cout << "  [PASS] C. 25-client concurrent TCP burst (200/204/400/500/503) verified\n";
+    }
+
+    // D. Concurrent/repeated shutdown under active + pending sockets, plus restart
+    {
+        HttpServer lc_srv(2, 8, 120);
+        std::string err;
+        TEST_CHECK(lc_srv.start_async(0, &bad_pool, err));
+        const int port = lc_srv.bound_port();
+        TEST_CHECK(lc_srv.is_running() && port > 0);
+
+        // 2 sockets occupy the 2 workers; 2 more sit in pending_sockets_
+        struct HeldGuard {
+            std::vector<std::intptr_t> fds;
+            void (*closer)(std::intptr_t);
+            ~HeldGuard() {
+                for (auto s : fds) closer(s);
+            }
+        } held{{}, close_sock};
+        for (int i = 0; i < 4; ++i) {
+            std::intptr_t s = connect_loopback(port);
+            held.fds.push_back(s);
+            send_str(s, "GET /search?q=hold HTTP/1.1\r\n");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // 4 threads call stop() concurrently
+        std::mutex gate_m;
+        std::condition_variable gate_cv;
+        bool go = false;
+        std::vector<std::thread> stoppers;
+        for (int i = 0; i < 4; ++i) {
+            stoppers.emplace_back([&]() {
+                {
+                    std::unique_lock<std::mutex> lk(gate_m);
+                    gate_cv.wait(lk, [&]() { return go; });
+                }
+                lc_srv.stop();
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(gate_m);
+            go = true;
+        }
+        gate_cv.notify_all();
+        for (auto& st : stoppers) st.join();
+        for (auto s : held.fds) close_sock(s);
+        held.fds.clear();
+
+        TEST_CHECK(!lc_srv.is_running() && lc_srv.bound_port() == 0);
+
+        // Sequential double stop()
+        lc_srv.stop();
+        TEST_CHECK(!lc_srv.is_running() && lc_srv.bound_port() == 0);
+
+        // Restart after shutdown
+        TEST_CHECK(lc_srv.start_async(0, &bad_pool, err));
+        const int restarted_port = lc_srv.bound_port();
+        TEST_CHECK(lc_srv.is_running() && restarted_port > 0);
+        verify_http_wire(exchange_once(restarted_port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n"), "200 OK");
+        lc_srv.stop();
+        TEST_CHECK(!lc_srv.is_running() && lc_srv.bound_port() == 0);
+        std::cout << "  [PASS] D. Concurrent/repeated stop(), active+pending cleanup, and restart verified\n";
+    }
+
+    // E. Offline connection-pool contention (PgConnectionPool(2) with 6 concurrent threads)
+    {
+        PgConnectionPool small_pool(2);
+        small_pool.configure(bad_cfg);
+
+        constexpr int kThreads = 6;
+        std::mutex gate_m;
+        std::condition_variable gate_cv;
+        bool go = false;
+        std::vector<int> statuses(kThreads, 0);
+        std::vector<std::thread> workers;
+        for (int i = 0; i < kThreads; ++i) {
+            workers.emplace_back([&, i]() {
+                {
+                    std::unique_lock<std::mutex> lk(gate_m);
+                    gate_cv.wait(lk, [&]() { return go; });
+                }
+                HttpResponse r = handle_http_request(
+                    "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &small_pool);
+                statuses[i] = r.status;
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(gate_m);
+            go = true;
+        }
+        gate_cv.notify_all();
+        for (auto& w : workers) w.join();
+        for (int i = 0; i < kThreads; ++i) {
+            TEST_CHECK(statuses[i] == 500);
+        }
+
+        // Verify no active_count_ leak: > max_connections subsequent calls must not deadlock
+        for (int i = 0; i < 3; ++i) {
+            HttpResponse r = handle_http_request(
+                "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &small_pool);
+            TEST_CHECK(r.status == 500);
+        }
+        small_pool.clear();
+        std::cout << "  [PASS] E. Offline PgConnectionPool(2) 6-thread contention & zero active-count leak verified\n";
+    }
+
+    std::cout << ">>> All Phase 6 Offline Concurrency & Reliability Tests PASSED!\n\n";
 }
 
 // -----------------------------------------------------------------------------
@@ -2017,6 +2545,45 @@ static void test_e3_e4_live_supabase() {
         TEST_CHECK(hr.body.find("\"total_matches\":7") != std::string::npos);
         TEST_CHECK(hr.body.find("\"candidate_count\":7") != std::string::npos);
 
+        // Phase 4 live E3-E4 delegation checks: severity normalization, source/component,
+        // timestamp NULL boundary, pagination offset, and filter-only query
+        HttpResponse h_warn = handle_http_request(
+            "GET /search?q=error&severity=WARNING HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_warn.status == 200 && h_warn.body.find("\"total_matches\":294") != std::string::npos);
+        TEST_CHECK(h_warn.body.find("\"severity\":\"WARN\"") != std::string::npos);
+
+        HttpResponse h_unk = handle_http_request(
+            "GET /search?q=database&severity=UNKNOWN HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_unk.status == 200 && h_unk.body.find("\"total_matches\":2") != std::string::npos);
+
+        HttpResponse h_src_inline = handle_http_request(
+            "GET /search?q=database&source=CustomApp%2FBackend HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        HttpResponse h_src_split = handle_http_request(
+            "GET /search?q=database&source=CustomApp&component=Backend HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_src_inline.status == 200 && h_src_inline.body.find("\"total_matches\":1") != std::string::npos);
+        TEST_CHECK(h_src_split.status == 200 && h_src_split.body.find("\"total_matches\":1") != std::string::npos);
+        TEST_CHECK(h_src_inline.body.find("CustomApp:1796019253") != std::string::npos);
+        TEST_CHECK(h_src_split.body.find("CustomApp:1796019253") != std::string::npos);
+
+        HttpResponse h_ts_incl = handle_http_request(
+            "GET /search?q=database&from=0&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        HttpResponse h_ts_excl = handle_http_request(
+            "GET /search?q=database&from=1&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_ts_incl.status == 200 && h_ts_incl.body.find("\"total_matches\":6") != std::string::npos);
+        TEST_CHECK(h_ts_excl.status == 200 && h_ts_excl.body.find("\"total_matches\":4") != std::string::npos);
+
+        HttpResponse h_page_oob = handle_http_request(
+            "GET /search?q=disk%20error&mode=or&limit=10&offset=10000 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_page_oob.status == 200);
+        TEST_CHECK(h_page_oob.body.find("\"count\":0") != std::string::npos);
+        TEST_CHECK(h_page_oob.body.find("\"total_matches\":1719") != std::string::npos);
+
+        HttpResponse h_filter_only = handle_http_request(
+            "GET /search?severity=WARN&source=CustomApp&limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(h_filter_only.status == 200);
+        TEST_CHECK(h_filter_only.body.find("\"tokens\":[]") != std::string::npos);
+        TEST_CHECK(h_filter_only.body.find("\"count\":") != std::string::npos);
+
         // Concurrent live TCP requests against E4 HttpServer worker pool
         HttpServer live_srv(4, 32);
         std::string srv_err;
@@ -2026,6 +2593,7 @@ static void test_e3_e4_live_supabase() {
             {"GET /search?q=database&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":7"},
             {"GET /search?q=error&severity=WARN&source=Hadoop HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":2"},
             {"GET /search?q=disk%20error&mode=or&limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":1719"},
+            {"GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sources\":["},
             {"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"e3_ready\":true"}
         };
         std::vector<std::thread> clients;
@@ -2061,10 +2629,133 @@ static void test_e3_e4_live_supabase() {
         for (auto& c : clients) c.join();
         live_srv.stop();
         for (std::size_t i = 0; i < http_cases.size(); ++i) {
-            TEST_CHECK(resps[i].find("200 OK") != std::string::npos);
-            TEST_CHECK(resps[i].find(http_cases[i].second) != std::string::npos);
+            const auto sep = resps[i].find("\r\n\r\n");
+            TEST_CHECK(sep != std::string::npos);
+            const std::string head = resps[i].substr(0, sep);
+            const std::string body = resps[i].substr(sep + 4);
+            TEST_CHECK(head.find("HTTP/1.1 200 OK") == 0);
+            TEST_CHECK(head.find("Content-Type: application/json; charset=utf-8\r\n") != std::string::npos);
+            TEST_CHECK(head.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+            TEST_CHECK(head.find("Cache-Control: no-store\r\n") != std::string::npos);
+            const auto cl_pos = head.find("Content-Length: ");
+            TEST_CHECK(cl_pos != std::string::npos);
+            const auto cl_end = head.find("\r\n", cl_pos);
+            const std::string cl_val = (cl_end == std::string::npos)
+                ? head.substr(cl_pos + 16)
+                : head.substr(cl_pos + 16, cl_end - (cl_pos + 16));
+            TEST_CHECK(std::stoull(cl_val) == body.size());
+            TEST_CHECK(body.find(http_cases[i].second) != std::string::npos);
         }
         std::cout << "  [PASS] 7. E4 /health, /sources, /search & 4 concurrent TCP clients verified\n";
+
+        // F. Live Supabase concurrency test: dedicated 16-worker E4 server + 16 concurrent TCP clients
+        // competing for the default 8-connection PgConnectionPool
+        {
+            struct LiveWsaGuard {
+#ifdef _WIN32
+                LiveWsaGuard() {
+                    WSADATA wsa{};
+                    TEST_CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+                }
+                ~LiveWsaGuard() { WSACleanup(); }
+#endif
+            } live_wsa_guard;
+
+            default_db_pool().clear();
+            HttpServer live_burst(16, 32, 5000);
+            std::string burst_err;
+            TEST_CHECK(live_burst.start_async(0, nullptr, burst_err));
+            const int burst_port = live_burst.bound_port();
+            TEST_CHECK(burst_port > 0);
+
+            constexpr int kLiveClients = 16;
+            std::mutex gate_m;
+            std::condition_variable gate_cv;
+            bool go = false;
+            std::vector<std::string> burst_resps(kLiveClients);
+            std::vector<std::string> expected_substr(kLiveClients);
+            std::vector<std::thread> burst_threads;
+            burst_threads.reserve(kLiveClients);
+
+            for (int i = 0; i < kLiveClients; ++i) {
+                std::string req;
+                if (i % 3 == 0) {
+                    req = "GET /search?q=database&limit=3 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                    expected_substr[i] = "\"total_matches\":7";
+                } else if (i % 3 == 1) {
+                    req = "GET /search?q=error&severity=WARN&source=Hadoop HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                    expected_substr[i] = "\"total_matches\":2";
+                } else {
+                    req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                    expected_substr[i] = "\"e3_ready\":true";
+                }
+                burst_threads.emplace_back([&, i, req]() {
+                    {
+                        std::unique_lock<std::mutex> lk(gate_m);
+                        gate_cv.wait(lk, [&]() { return go; });
+                    }
+#ifdef _WIN32
+                    SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+                    TEST_CHECK(s != INVALID_SOCKET);
+#else
+                    int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                    TEST_CHECK(s >= 0);
+#endif
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    addr.sin_port = htons(static_cast<unsigned short>(burst_port));
+                    TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                    ::send(s, req.data(), static_cast<int>(req.size()), 0);
+                    char buf[4096];
+                    for (;;) {
+                        int n = ::recv(s, buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        burst_resps[i].append(buf, static_cast<std::size_t>(n));
+                    }
+#ifdef _WIN32
+                    closesocket(s);
+#else
+                    ::close(s);
+#endif
+                });
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(gate_m);
+                go = true;
+            }
+            gate_cv.notify_all();
+            for (auto& bt : burst_threads) bt.join();
+            live_burst.stop();
+
+            for (int i = 0; i < kLiveClients; ++i) {
+                const auto sep = burst_resps[i].find("\r\n\r\n");
+                TEST_CHECK(sep != std::string::npos);
+                const std::string head = burst_resps[i].substr(0, sep);
+                const std::string head_lines = head + "\r\n";
+                const std::string body = burst_resps[i].substr(sep + 4);
+                TEST_CHECK(head.find("HTTP/1.1 200 OK") == 0);
+                TEST_CHECK(head_lines.find("Content-Type: application/json; charset=utf-8\r\n") != std::string::npos);
+                TEST_CHECK(head_lines.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+                TEST_CHECK(head_lines.find("Cache-Control: no-store\r\n") != std::string::npos);
+                const auto cl_pos = head_lines.find("Content-Length: ");
+                TEST_CHECK(cl_pos != std::string::npos);
+                const auto cl_end = head_lines.find("\r\n", cl_pos);
+                const std::string cl_val = head_lines.substr(cl_pos + 16, cl_end - (cl_pos + 16));
+                TEST_CHECK(std::stoull(cl_val) == body.size());
+                TEST_CHECK(body.find(expected_substr[i]) != std::string::npos);
+            }
+
+            // Verify pool reuse and zero connection leaks after 16-client burst
+            Query q_after;
+            q_after.term = "database";
+            QueryResult res_after;
+            std::string after_err;
+            TEST_CHECK(search_logs(q_after, res_after, after_err) && after_err.empty());
+            TEST_CHECK(res_after.used_reused_connection && res_after.total_matches == 7);
+            std::cout << "  [PASS] F. Live 16-worker/16-client concurrency against 8-connection pool & reuse verified\n";
+        }
     }
 
     // 8. Phase 9: Ground-truth SQL verification + 5-repetition latency benchmarks
@@ -2296,6 +2987,9 @@ int main(int argc, char** argv) {
 
     // 11. Phases 6-7: E3/E4 Offline Validation, Error Handling & HTTP Suite
     test_e3_e4_offline_validation_and_http();
+
+    // 12. E4 Phase 6: Concurrency, Overload Protection & Reliability Suite
+    test_phase6_concurrency_and_reliability();
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--live-db") {

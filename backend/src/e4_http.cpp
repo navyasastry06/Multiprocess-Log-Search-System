@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -71,14 +74,70 @@ bool parse_int64_strict(const std::string& s, std::int64_t& out) {
     }
 }
 
+double finite_or_zero(double v) {
+    return std::isfinite(v) ? v : 0.0;
+}
+
+std::string serialize_error_json(const std::string& message) {
+    return "{\"error\":\"" + json_escape(message) + "\"}";
+}
+
+HttpResponse make_json_error(int status, const char* status_text, const std::string& message) {
+    return HttpResponse{status, status_text, "application/json", serialize_error_json(message)};
+}
+
+std::string serialize_health_json(const HealthStatus& hs, bool ok) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(3);
+    out << "{"
+        << "\"status\":\"" << (ok ? "ok" : "unavailable") << "\","
+        << "\"engine\":\"E4\","
+        << "\"backend\":\"postgresql\","
+        << "\"e3_ready\":" << (ok ? "true" : "false") << ","
+        << "\"db_connected\":" << (hs.db_connected ? "true" : "false") << ","
+        << "\"index_populated\":" << (hs.index_populated ? "true" : "false") << ","
+        << "\"check_ms\":" << finite_or_zero(hs.check_ms);
+    if (!hs.error.empty()) {
+        out << ",\"error\":\"" << json_escape(hs.error) << "\"";
+    }
+    out << "}";
+    return out.str();
+}
+
+std::string serialize_sources_json(const std::vector<std::string>& sources) {
+    std::ostringstream out;
+    out << "{\"sources\":[";
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (i > 0) out << ',';
+        out << '"' << json_escape(sources[i]) << '"';
+    }
+    out << "]}";
+    return out.str();
+}
+
 std::string format_http_response(const HttpResponse& resp) {
     std::ostringstream out;
     out << "HTTP/1.1 " << resp.status << ' ' << resp.status_text << "\r\n"
-        << "Content-Type: " << resp.content_type << "\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
         << "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type\r\n"
-        << "Connection: close\r\n"
+        << "Access-Control-Allow-Headers: Content-Type, Accept\r\n"
+        << "Access-Control-Max-Age: 86400\r\n"
+        << "Cache-Control: no-store\r\n"
+        << "Connection: close\r\n";
+    if (resp.status == 405) {
+        out << "Allow: GET, OPTIONS\r\n";
+    }
+    if (resp.status == 503) {
+        out << "Retry-After: 1\r\n";
+    }
+    if (resp.status == 204) {
+        out << "\r\n";
+        return out.str();
+    }
+    const std::string content_type = (resp.content_type == "application/json")
+        ? "application/json; charset=utf-8"
+        : resp.content_type;
+    out << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << resp.body.size() << "\r\n"
         << "\r\n"
         << resp.body;
@@ -109,10 +168,10 @@ std::string serialize_search_json(const QueryResult& res) {
         << "\"count\":" << res.records.size() << ","
         << "\"total_matches\":" << res.total_matches << ","
         << "\"candidate_count\":" << res.candidate_count << ","
-        << "\"latency_ms\":" << res.latency_ms << ","
-        << "\"connect_ms\":" << res.connect_ms << ","
-        << "\"candidate_ms\":" << res.candidate_ms << ","
-        << "\"fetch_ms\":" << res.fetch_ms << ","
+        << "\"latency_ms\":" << finite_or_zero(res.latency_ms) << ","
+        << "\"connect_ms\":" << finite_or_zero(res.connect_ms) << ","
+        << "\"candidate_ms\":" << finite_or_zero(res.candidate_ms) << ","
+        << "\"fetch_ms\":" << finite_or_zero(res.fetch_ms) << ","
         << "\"results\":[";
 
     for (std::size_t i = 0; i < res.records.size(); ++i) {
@@ -158,6 +217,73 @@ std::string last_socket_error_string() {
     return std::strerror(errno);
 }
 #endif
+
+int sanitize_io_timeout_ms(int io_timeout_ms) {
+    if (io_timeout_ms <= 0) return 5000;
+    return std::min(io_timeout_ms, 300000);
+}
+
+void apply_socket_timeouts(NativeSocket sock, int timeout_ms) {
+#ifdef _WIN32
+    DWORD tv_ms = static_cast<DWORD>(timeout_ms);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int no_sigpipe = 1;
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+#endif
+}
+
+enum class AcceptErrorKind {
+    Fatal,
+    ResourceExhausted,
+    Transient
+};
+
+AcceptErrorKind classify_accept_error() {
+#ifdef _WIN32
+    const int err = WSAGetLastError();
+    if (err == WSAENOTSOCK || err == WSAEINVAL || err == WSANOTINITIALISED || err == WSAEFAULT) {
+        return AcceptErrorKind::Fatal;
+    }
+    if (err == WSAEMFILE || err == WSAENOBUFS) {
+        return AcceptErrorKind::ResourceExhausted;
+    }
+    if (err == WSAEINTR || err == WSAECONNRESET || err == WSAEWOULDBLOCK) {
+        return AcceptErrorKind::Transient;
+    }
+    return AcceptErrorKind::ResourceExhausted;
+#else
+    const int err = errno;
+    if (err == EBADF || err == EINVAL || err == ENOTSOCK || err == EOPNOTSUPP) {
+        return AcceptErrorKind::Fatal;
+    }
+    if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+        return AcceptErrorKind::ResourceExhausted;
+    }
+    if (err == EINTR || err == ECONNABORTED
+#ifdef EPROTO
+        || err == EPROTO
+#endif
+#ifdef EAGAIN
+        || err == EAGAIN
+#endif
+#if defined(EWOULDBLOCK) && (!defined(EAGAIN) || EWOULDBLOCK != EAGAIN)
+        || err == EWOULDBLOCK
+#endif
+    ) {
+        return AcceptErrorKind::Transient;
+    }
+    return AcceptErrorKind::ResourceExhausted;
+#endif
+}
 
 void send_all_and_close(std::intptr_t raw_sock, const std::string& wire) {
     NativeSocket sock = static_cast<NativeSocket>(raw_sock);
@@ -243,36 +369,33 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
     std::istringstream in(request_line);
     std::string method, target, version, extra;
     if (!(in >> method >> target >> version) || (in >> extra)) {
-        return HttpResponse{400, "Bad Request", "application/json",
-                            "{\"error\":\"malformed HTTP request line\"}"};
+        return make_json_error(400, "Bad Request", "malformed HTTP request line");
     }
 
     if (!is_valid_http_version_syntax(version)) {
-        return HttpResponse{400, "Bad Request", "application/json",
-                            "{\"error\":\"malformed HTTP version\"}"};
+        return make_json_error(400, "Bad Request", "malformed HTTP version");
     }
 
     if (version != "HTTP/1.1" && version != "HTTP/1.0") {
-        return HttpResponse{505, "HTTP Version Not Supported", "application/json",
-                            "{\"error\":\"HTTP version not supported; use HTTP/1.0 or HTTP/1.1\"}"};
+        return make_json_error(505, "HTTP Version Not Supported",
+                               "HTTP version not supported; use HTTP/1.0 or HTTP/1.1");
     }
 
     if (method == "OPTIONS") {
         if (target != "*" && !is_valid_origin_target(target)) {
-            return HttpResponse{400, "Bad Request", "application/json",
-                                "{\"error\":\"invalid request target; expected origin-form path starting with '/'\"}"};
+            return make_json_error(400, "Bad Request",
+                                   "invalid request target; expected origin-form path starting with '/'");
         }
-        return HttpResponse{204, "No Content", "application/json", ""};
+        return HttpResponse{204, "No Content", "", ""};
     }
 
     if (method != "GET") {
-        return HttpResponse{405, "Method Not Allowed", "application/json",
-                            "{\"error\":\"method not allowed; use GET\"}"};
+        return make_json_error(405, "Method Not Allowed", "method not allowed; use GET");
     }
 
     if (!is_valid_origin_target(target)) {
-        return HttpResponse{400, "Bad Request", "application/json",
-                            "{\"error\":\"invalid request target; expected origin-form path starting with '/' without fragments\"}"};
+        return make_json_error(400, "Bad Request",
+                               "invalid request target; expected origin-form path starting with '/' without fragments");
     }
 
     const auto qpos = target.find('?');
@@ -282,46 +405,25 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
     if (path == "/health") {
         HealthStatus hs;
         const bool ok = check_health(hs, pool);
-        std::ostringstream out;
-        out << std::fixed << std::setprecision(3);
-        out << "{"
-            << "\"status\":\"" << (ok ? "ok" : "unavailable") << "\","
-            << "\"engine\":\"E4\","
-            << "\"backend\":\"postgresql\","
-            << "\"e3_ready\":" << (ok ? "true" : "false") << ","
-            << "\"db_connected\":" << (hs.db_connected ? "true" : "false") << ","
-            << "\"index_populated\":" << (hs.index_populated ? "true" : "false") << ","
-            << "\"check_ms\":" << hs.check_ms;
-        if (!hs.error.empty()) {
-            out << ",\"error\":\"" << json_escape(hs.error) << "\"";
-        }
-        out << "}";
+        const std::string body = serialize_health_json(hs, ok);
         if (!ok) {
-            return HttpResponse{503, "Service Unavailable", "application/json", out.str()};
+            return HttpResponse{503, "Service Unavailable", "application/json", body};
         }
-        return HttpResponse{200, "OK", "application/json", out.str()};
+        return HttpResponse{200, "OK", "application/json", body};
     }
 
     if (path == "/sources") {
         std::vector<std::string> sources;
         std::string error;
         if (!list_sources(sources, error, pool)) {
-            return HttpResponse{503, "Service Unavailable", "application/json",
-                                "{\"error\":\"" + json_escape(error) + "\"}"};
+            return make_json_error(503, "Service Unavailable", error);
         }
-        std::ostringstream out;
-        out << "{\"sources\":[";
-        for (std::size_t i = 0; i < sources.size(); ++i) {
-            if (i > 0) out << ',';
-            out << '"' << json_escape(sources[i]) << '"';
-        }
-        out << "]}";
-        return HttpResponse{200, "OK", "application/json", out.str()};
+        return HttpResponse{200, "OK", "application/json", serialize_sources_json(sources)};
     }
 
     if (path != "/search") {
-        return HttpResponse{404, "Not Found", "application/json",
-                            "{\"error\":\"endpoint not found; use GET /search?q=term, GET /sources, or GET /health\"}"};
+        return make_json_error(404, "Not Found",
+                               "endpoint not found; use GET /search?q=term, GET /sources, or GET /health");
     }
 
     Query q;
@@ -340,16 +442,15 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
 
                 std::string k, v;
                 if (!url_decode(raw_k, k) || !url_decode(raw_v, v)) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"invalid percent-encoding in query parameter\"}"};
+                    return make_json_error(400, "Bad Request",
+                                           "invalid percent-encoding in query parameter");
                 }
                 if (k.empty()) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"empty query parameter name\"}"};
+                    return make_json_error(400, "Bad Request", "empty query parameter name");
                 }
                 if (!seen_params.insert(k).second) {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"duplicate query parameter: '" + json_escape(k) + "'\"}"};
+                    return make_json_error(400, "Bad Request",
+                                           "duplicate query parameter: '" + k + "'");
                 }
 
                 if (k == "q") {
@@ -365,32 +466,28 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
                     if (m.empty() || m == "and") q.mode = MatchMode::AND;
                     else if (m == "or") q.mode = MatchMode::OR;
                     else {
-                        return HttpResponse{400, "Bad Request", "application/json",
-                                            "{\"error\":\"invalid mode; expected 'and' or 'or'\"}"};
+                        return make_json_error(400, "Bad Request",
+                                               "invalid mode; expected 'and' or 'or'");
                     }
                 } else if (k == "from") {
                     if (!v.empty() && !parse_int64_strict(v, q.from_ts)) {
-                        return HttpResponse{400, "Bad Request", "application/json",
-                                            "{\"error\":\"invalid 'from' timestamp\"}"};
+                        return make_json_error(400, "Bad Request", "invalid 'from' timestamp");
                     }
                 } else if (k == "to") {
                     if (!v.empty() && !parse_int64_strict(v, q.to_ts)) {
-                        return HttpResponse{400, "Bad Request", "application/json",
-                                            "{\"error\":\"invalid 'to' timestamp\"}"};
+                        return make_json_error(400, "Bad Request", "invalid 'to' timestamp");
                     }
                 } else if (k == "limit") {
                     if (!v.empty() && !parse_int64_strict(v, q.limit)) {
-                        return HttpResponse{400, "Bad Request", "application/json",
-                                            "{\"error\":\"invalid 'limit' parameter\"}"};
+                        return make_json_error(400, "Bad Request", "invalid 'limit' parameter");
                     }
                 } else if (k == "offset") {
                     if (!v.empty() && !parse_int64_strict(v, q.offset)) {
-                        return HttpResponse{400, "Bad Request", "application/json",
-                                            "{\"error\":\"invalid 'offset' parameter\"}"};
+                        return make_json_error(400, "Bad Request", "invalid 'offset' parameter");
                     }
                 } else {
-                    return HttpResponse{400, "Bad Request", "application/json",
-                                        "{\"error\":\"unknown query parameter: '" + json_escape(k) + "'\"}"};
+                    return make_json_error(400, "Bad Request",
+                                           "unknown query parameter: '" + k + "'");
                 }
             }
             if (amp == std::string::npos) break;
@@ -401,15 +498,16 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
     QueryResult res;
     std::string error;
     if (!search_logs(q, res, error, pool)) {
-        const bool is_validation_error =
-            error.rfind("invalid ", 0) == 0 ||
+        const bool is_query_validation_error =
+            error.rfind("invalid timestamp range", 0) == 0 ||
+            error.rfind("invalid pagination", 0) == 0 ||
+            error.rfind("invalid severity filter", 0) == 0 ||
+            error.rfind("invalid source filter", 0) == 0 ||
             error.rfind("conflicting ", 0) == 0;
-        if (is_validation_error) {
-            return HttpResponse{400, "Bad Request", "application/json",
-                                "{\"error\":\"" + json_escape(error) + "\"}"};
+        if (is_query_validation_error) {
+            return make_json_error(400, "Bad Request", error);
         }
-        return HttpResponse{500, "Internal Server Error", "application/json",
-                            "{\"error\":\"" + json_escape(error) + "\"}"};
+        return make_json_error(500, "Internal Server Error", error);
     }
 
     return HttpResponse{200, "OK", "application/json", serialize_search_json(res)};
@@ -419,16 +517,24 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
 // Concurrent Worker-Pool HttpServer
 // -----------------------------------------------------------------------------
 
-HttpServer::HttpServer(std::size_t worker_count, std::size_t max_pending)
+HttpServer::HttpServer(std::size_t worker_count,
+                       std::size_t max_pending,
+                       int io_timeout_ms)
     : worker_count_(std::max<std::size_t>(1, worker_count)),
-      max_pending_(std::max<std::size_t>(1, max_pending)) {}
+      max_pending_(std::max<std::size_t>(1, max_pending)),
+      io_timeout_ms_(sanitize_io_timeout_ms(io_timeout_ms)) {}
 
 HttpServer::~HttpServer() {
     stop();
 }
 
 bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
-    stop();
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return start_locked(port, pool, error);
+}
+
+bool HttpServer::start_locked(int port, PgConnectionPool* pool, std::string& error) {
+    stop_locked();
     error.clear();
 
     if (port < 0 || port > 65535) {
@@ -452,7 +558,7 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
     NativeSocket server = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server == kInvalidNativeSocket) {
         error = "socket creation failed: " + last_socket_error_string();
-        stop();
+        stop_locked();
         return false;
     }
 
@@ -468,11 +574,14 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<unsigned short>(port));
 
+    const std::size_t clamped_backlog = std::clamp<std::size_t>(max_pending_, 64, 1024);
+    const int listen_backlog = static_cast<int>(clamped_backlog);
+
     if (::bind(server, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(server, 64) != 0) {
+        ::listen(server, listen_backlog) != 0) {
         error = "bind/listen failed on port " + std::to_string(port) + ": " + last_socket_error_string();
         close_native_socket(static_cast<std::intptr_t>(server));
-        stop();
+        stop_locked();
         return false;
     }
 
@@ -483,9 +592,9 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
     socklen_t len = sizeof(actual);
 #endif
     if (::getsockname(server, reinterpret_cast<sockaddr*>(&actual), &len) == 0) {
-        bound_port_ = static_cast<int>(ntohs(actual.sin_port));
+        bound_port_.store(static_cast<int>(ntohs(actual.sin_port)));
     } else {
-        bound_port_ = port;
+        bound_port_.store(port);
     }
 
     listen_socket_.store(static_cast<std::intptr_t>(server));
@@ -500,7 +609,8 @@ bool HttpServer::start(int port, PgConnectionPool* pool, std::string& error) {
 }
 
 bool HttpServer::start_async(int port, PgConnectionPool* pool, std::string& error) {
-    if (!start(port, pool, error)) return false;
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!start_locked(port, pool, error)) return false;
     accept_thread_ = std::thread(&HttpServer::run_accept_loop, this);
     return true;
 }
@@ -513,9 +623,13 @@ void HttpServer::run_accept_loop() {
         NativeSocket client = ::accept(lsock, nullptr, nullptr);
         if (client == kInvalidNativeSocket) {
             if (stopping_.load() || listen_socket_.load() == -1) break;
-#ifndef _WIN32
-            if (errno == EINTR) continue;
-#endif
+            const AcceptErrorKind kind = classify_accept_error();
+            if (kind == AcceptErrorKind::Fatal) {
+                break;
+            }
+            if (kind == AcceptErrorKind::ResourceExhausted) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             continue;
         }
 
@@ -532,8 +646,9 @@ void HttpServer::run_accept_loop() {
         if (accepted) {
             queue_cv_.notify_one();
         } else {
-            HttpResponse busy{503, "Service Unavailable", "application/json",
-                              "{\"error\":\"server busy; pending request queue full\"}"};
+            apply_socket_timeouts(client, io_timeout_ms_);
+            HttpResponse busy = make_json_error(503, "Service Unavailable",
+                                                "server busy; pending request queue full");
             send_all_and_close(raw_client, format_http_response(busy));
         }
     }
@@ -560,21 +675,7 @@ void HttpServer::worker_loop() {
 
 void HttpServer::handle_client(std::intptr_t raw_socket) {
     NativeSocket client = static_cast<NativeSocket>(raw_socket);
-
-#ifdef _WIN32
-    DWORD timeout_ms = 5000;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-#else
-    timeval tv{};
-    tv.tv_sec = 5;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#ifdef SO_NOSIGPIPE
-    int no_sigpipe = 1;
-    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
-#endif
-#endif
+    apply_socket_timeouts(client, io_timeout_ms_);
 
     std::string req;
     char buf[4096];
@@ -614,15 +715,15 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
     }
 
     if (timed_out && !headers_complete) {
-        HttpResponse resp{408, "Request Timeout", "application/json",
-                          "{\"error\":\"request timed out before headers completed\"}"};
+        HttpResponse resp = make_json_error(408, "Request Timeout",
+                                            "request timed out before headers completed");
         send_all_and_close(raw_socket, format_http_response(resp));
         return;
     }
 
     if (!headers_complete && req.size() >= kMaxHeaderBytes) {
-        HttpResponse resp{431, "Request Header Fields Too Large", "application/json",
-                          "{\"error\":\"request headers exceed maximum allowed size\"}"};
+        HttpResponse resp = make_json_error(431, "Request Header Fields Too Large",
+                                            "request headers exceed maximum allowed size");
         send_all_and_close(raw_socket, format_http_response(resp));
         return;
     }
@@ -632,6 +733,11 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
 }
 
 void HttpServer::stop() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    stop_locked();
+}
+
+void HttpServer::stop_locked() {
     stopping_.store(true);
 
     const std::intptr_t lsock = listen_socket_.exchange(-1);
@@ -662,7 +768,7 @@ void HttpServer::stop() {
         }
     }
 
-    bound_port_ = 0;
+    bound_port_.store(0);
     running_.store(false);
 
 #ifdef _WIN32
