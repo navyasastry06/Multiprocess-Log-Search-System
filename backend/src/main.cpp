@@ -2,6 +2,7 @@
 #include "logsearch/e2_index.hpp"
 #include "logsearch/e3_query.hpp"
 #include "logsearch/e4_http.hpp"
+#include "logsearch/e4_security.hpp"
 #include "logsearch/e5_recovery.hpp"
 #include <cstdlib>
 #include <iostream>
@@ -18,7 +19,8 @@ void print_usage() {
         << "  search <term> [--severity S] [--source DS] [--component C] [--from TS] [--to TS] [--mode and|or] [--limit N] [--offset N]\n"
         << "  search --tsv <log> <index> <term>\n"
         << "  recover <log> <index>\n"
-        << "  serve <port> | serve <log> <index> <port>\n";
+        << "  serve <port> | serve <log> <index> <port>\n"
+        << "  hash-password   (reads admin password from stdin; prints PBKDF2-HMAC-SHA256 hash)\n";
 }
 
 bool parse_int64_arg(const std::string& val, std::int64_t& out) {
@@ -164,6 +166,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << error << '\n';
+        return 0;
+    }
+    if (cmd == "hash-password") {
+        std::string pw;
+        if (!std::getline(std::cin, pw)) {
+            std::cerr << "failed to read password from stdin\n";
+            return 2;
+        }
+        if (!pw.empty() && pw.back() == '\r') pw.pop_back();
+        std::string hash;
+        if (!ls::hash_password_pbkdf2(pw, hash, error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        std::cout << "ADMIN_PASSWORD_HASH=" << hash << '\n';
         return 0;
     }
     if (cmd == "serve") {

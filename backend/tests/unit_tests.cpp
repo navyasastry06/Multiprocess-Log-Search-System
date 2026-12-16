@@ -3,6 +3,7 @@
 #include "logsearch/e2_index.hpp"
 #include "logsearch/e3_query.hpp"
 #include "logsearch/e4_http.hpp"
+#include "logsearch/e4_security.hpp"
 #include "logsearch/e5_recovery.hpp"
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -1546,20 +1548,50 @@ static void test_e3_e4_offline_validation_and_http() {
         TEST_CHECK(!search_logs(q, res, err, &bad_pool));
         TEST_CHECK(!err.empty());
 
-        // E4 surfaces DB errors as 500 on /search and 503 on /health + /sources
-        HttpResponse hr = handle_http_request("GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
-        TEST_CHECK(hr.status == 500);
-        TEST_CHECK(hr.body.find("\"error\"") != std::string::npos);
+        // Phase 1 Security: unauthenticated /health and /sources reject with 401;
+        // /api/public/health returns minimal availability without DB/index diagnostics;
+        // /api/public/sources and /search sanitize DB errors;
+        // authenticated /api/admin/health and /api/admin/sources surface full diagnostics
+        SecurityManager test_sec;
+        AdminAuthConfig test_admin_cfg;
+        test_admin_cfg.configured = true;
+        test_admin_cfg.username = "secadmin";
+        std::string hash_err;
+        TEST_CHECK(hash_password_pbkdf2("Phase1AdminPass!", test_admin_cfg.password_hash, hash_err, 10000));
+        test_admin_cfg.session_ttl_seconds = 3600;
+        test_sec.set_admin_config(test_admin_cfg);
 
-        HttpResponse hh = handle_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
+        std::string admin_tok;
+        int admin_ttl = 0;
+        std::string login_err;
+        TEST_CHECK(test_sec.login("secadmin", "Phase1AdminPass!", admin_tok, admin_ttl, login_err) == LoginResult::Success);
+        const std::string auth_hdr = "Authorization: Bearer " + admin_tok + "\r\n";
+
+        HttpResponse hr = handle_http_request("GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool, &test_sec);
+        TEST_CHECK(hr.status == 500);
+        TEST_CHECK(hr.body.find("\"error\":\"search service is temporarily unavailable\"") != std::string::npos);
+
+        HttpResponse unauth_hh = handle_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool, &test_sec);
+        TEST_CHECK(unauth_hh.status == 401);
+
+        HttpResponse unauth_hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool, &test_sec);
+        TEST_CHECK(unauth_hs.status == 401);
+
+        HttpResponse pub_hh = handle_http_request("GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool, &test_sec);
+        TEST_CHECK(pub_hh.status == 503);
+        TEST_CHECK(pub_hh.body.find("\"search_ready\":false") != std::string::npos);
+        TEST_CHECK(pub_hh.body.find("db_connected") == std::string::npos);
+        TEST_CHECK(pub_hh.body.find("index_populated") == std::string::npos);
+
+        HttpResponse hh = handle_http_request("GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n", &bad_pool, &test_sec);
         TEST_CHECK(hh.status == 503);
         TEST_CHECK(hh.body.find("\"e3_ready\":false") != std::string::npos);
 
-        HttpResponse hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &bad_pool);
+        HttpResponse hs = handle_http_request("GET /api/admin/sources HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n", &bad_pool, &test_sec);
         TEST_CHECK(hs.status == 503);
 
         // Phase 4: DB configuration errors (invalid DB_PORT / DB_CONNECT_TIMEOUT / DB_SSLMODE)
-        // must surface as 500 on /search (not 400) and 503 on /health + /sources
+        // must surface as 500 on /search (not 400) and 503 on authenticated /api/admin/health + /sources
         {
             struct ScopedEnvGuard {
                 std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
@@ -1614,48 +1646,65 @@ static void test_e3_e4_offline_validation_and_http() {
 
                 PgConnectionPool cfg_err_pool(1);
                 HttpResponse r_search = handle_http_request(
-                    "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                    "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool, &test_sec);
                 TEST_CHECK(r_search.status == 500);
-                TEST_CHECK(r_search.body.find("\"error\"") != std::string::npos);
+                TEST_CHECK(r_search.body.find("\"error\":\"search service is temporarily unavailable\"") != std::string::npos);
+
+                HttpResponse r_admin_search = handle_http_request(
+                    "GET /api/admin/search?q=database HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n",
+                    &cfg_err_pool, &test_sec);
+                TEST_CHECK(r_admin_search.status == 500);
+                TEST_CHECK(r_admin_search.body.find(kv.first) != std::string::npos);
 
                 HttpResponse r_health = handle_http_request(
-                    "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                    "GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n",
+                    &cfg_err_pool, &test_sec);
                 TEST_CHECK(r_health.status == 503);
                 TEST_CHECK(r_health.body.find("\"e3_ready\":false") != std::string::npos);
 
                 HttpResponse r_sources = handle_http_request(
-                    "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", &cfg_err_pool);
+                    "GET /api/admin/sources HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n",
+                    &cfg_err_pool, &test_sec);
                 TEST_CHECK(r_sources.status == 503);
             }
         }
 
-        // Phase 4: E3 delegation offline verification (punctuation-only, parameter forwarding,
-        // matching source/component, and filter-only DB path)
+        // Phase 4 + Phase 1: E3 delegation offline verification
+        // Public /search omits tokens & internal timing fields; /api/admin/search includes them
         {
-            HttpResponse punct_q = handle_http_request(
+            HttpResponse punct_pub = handle_http_request(
                 "GET /search?q=!!!%20---&severity=WARNING&source=Android%2FWindowManager&component=WindowManager&from=100&to=500&mode=or&limit=15&offset=5 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                &bad_pool);
-            TEST_CHECK(punct_q.status == 200);
-            TEST_CHECK(punct_q.body.find("\"count\":0") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"tokens\":[]") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"mode\":\"or\"") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"severity\":\"WARN\"") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"source\":\"Android\"") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"component\":\"WindowManager\"") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"from_ts\":100") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"to_ts\":500") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"limit\":15") != std::string::npos);
-            TEST_CHECK(punct_q.body.find("\"offset\":5") != std::string::npos);
+                &bad_pool, &test_sec);
+            TEST_CHECK(punct_pub.status == 200);
+            TEST_CHECK(punct_pub.body.find("\"count\":0") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"tokens\"") == std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"connect_ms\"") == std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"mode\":\"or\"") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"severity\":\"WARN\"") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"source\":\"Android\"") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"component\":\"WindowManager\"") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"from_ts\":100") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"to_ts\":500") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"limit\":15") != std::string::npos);
+            TEST_CHECK(punct_pub.body.find("\"offset\":5") != std::string::npos);
+
+            HttpResponse punct_adm = handle_http_request(
+                "GET /api/admin/search?q=!!!%20---&severity=WARNING&source=Android%2FWindowManager&component=WindowManager&from=100&to=500&mode=or&limit=15&offset=5 HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "\r\n",
+                &bad_pool, &test_sec);
+            TEST_CHECK(punct_adm.status == 200);
+            TEST_CHECK(punct_adm.body.find("\"tokens\":[]") != std::string::npos);
+            TEST_CHECK(punct_adm.body.find("\"connect_ms\":") != std::string::npos);
 
             // Filter-only query delegates to E3's DB path (fails with 500 against bad_pool, not short-circuited)
             HttpResponse filter_only = handle_http_request(
                 "GET /search?severity=ERROR&from=100&to=500&limit=10&offset=5 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                &bad_pool);
+                &bad_pool, &test_sec);
             TEST_CHECK(filter_only.status == 500);
         }
 
         // E4 concurrent HttpServer worker pool offline test (including client early disconnect)
-        HttpServer srv(4, 16);
+        test_sec.reset_rate_limits();
+        HttpServer srv(4, 16, 5000, &test_sec);
         std::string srv_err;
         TEST_CHECK(srv.start_async(0, &bad_pool, srv_err));
         const int port = srv.bound_port();
@@ -1703,7 +1752,7 @@ static void test_e3_e4_offline_validation_and_http() {
         // Disconnect without sending bytes
         tcp_exchange("", true);
 
-        // Concurrent invalid/health requests through worker pool
+        // Concurrent invalid/public-health requests through worker pool
         std::vector<std::thread> clients;
         std::vector<std::string> responses(4);
         for (int i = 0; i < 4; ++i) {
@@ -1711,7 +1760,7 @@ static void test_e3_e4_offline_validation_and_http() {
                 if (i % 2 == 0) {
                     responses[i] = tcp_exchange("GET /search?q=err&mode=xor HTTP/1.1\r\nHost: localhost\r\n\r\n", false);
                 } else {
-                    responses[i] = tcp_exchange("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", false);
+                    responses[i] = tcp_exchange("GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", false);
                 }
             });
         }
@@ -1825,26 +1874,37 @@ static void test_e3_e4_offline_validation_and_http() {
             "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n", "404 Not Found", false);
         TEST_CHECK(r404.find("{\"error\":") != std::string::npos);
 
-        // 500 Internal Server Error on /search DB failure
+        // 500 Internal Server Error on /search DB failure (sanitized error)
         const std::string r500 = check_wire_response(
             "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n", "500 Internal Server Error", false);
         TEST_CHECK(r500.find("{\"error\":") != std::string::npos);
 
-        // 503 Service Unavailable on /health and /sources DB failure
-        const std::string r503_h = check_wire_response(
-            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
-        TEST_CHECK(r503_h.find("\"status\":\"unavailable\"") != std::string::npos);
-        TEST_CHECK(r503_h.find("\"e3_ready\":false") != std::string::npos);
+        // 503 Service Unavailable on /api/public/health (minimal availability only)
+        const std::string r503_pub_h = check_wire_response(
+            "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
+        TEST_CHECK(r503_pub_h.find("\"status\":\"unavailable\"") != std::string::npos);
+        TEST_CHECK(r503_pub_h.find("\"search_ready\":false") != std::string::npos);
+        TEST_CHECK(r503_pub_h.find("db_connected") == std::string::npos);
 
+        // 401 Unauthorized on unauthenticated /health and /sources
+        const std::string r401_h = send_raw_to_port(
+            restarted_port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(r401_h.find("HTTP/1.1 401 Unauthorized") == 0);
+
+        const std::string r401_s = send_raw_to_port(
+            restarted_port, "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TEST_CHECK(r401_s.find("HTTP/1.1 401 Unauthorized") == 0);
+
+        // 503 Service Unavailable on /api/public/sources DB failure (sanitized)
         const std::string r503_s = check_wire_response(
-            "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
+            "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable", false);
         TEST_CHECK(r503_s.find("{\"error\":") != std::string::npos);
 
-        // 200 OK JSON escaping + finite numeric fields over TCP
+        // 200 OK JSON escaping + finite numeric fields over TCP (public /search omits tokens)
         const std::string r200 = check_wire_response(
             "GET /search?q=%22%5C%09%21 HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK", false);
         TEST_CHECK(r200.find("\"term\":\"\\\"\\\\\\t!\"") != std::string::npos);
-        TEST_CHECK(r200.find("\"tokens\":[]") != std::string::npos);
+        TEST_CHECK(r200.find("\"tokens\"") == std::string::npos);
         TEST_CHECK(r200.find("\"latency_ms\":") != std::string::npos);
         TEST_CHECK(r200.find("nan") == std::string::npos && r200.find("inf") == std::string::npos);
 
@@ -1985,6 +2045,7 @@ static void test_e3_e4_offline_validation_and_http() {
 static void test_phase6_concurrency_and_reliability() {
     using namespace ls;
     std::cout << ">>> Running Phase 6 Concurrency, Overload & Reliability Test Suite...\n";
+    default_security_manager().reset_rate_limits();
 
     struct ScopedWsa {
 #ifdef _WIN32
@@ -2089,12 +2150,22 @@ static void test_phase6_concurrency_and_reliability() {
     bad_pool.configure(bad_cfg);
 
     // A. Queue saturation (503 Retry-After: 1) and recovery using HttpServer(1, 1, 2000)
+    // Deterministic synchronization + repeated saturation cycles verifying Windows TCP shutdown
     {
         HttpServer sat_srv(1, 1, 2000);
         std::string err;
         TEST_CHECK(sat_srv.start_async(0, &bad_pool, err));
         const int port = sat_srv.bound_port();
         TEST_CHECK(port > 0);
+
+        auto wait_until = [](auto pred) -> bool {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (pred()) return true;
+                std::this_thread::yield();
+            }
+            return pred();
+        };
 
         struct SocketCleanup {
             std::vector<std::intptr_t> fds;
@@ -2106,41 +2177,49 @@ static void test_phase6_concurrency_and_reliability() {
             }
         } cleanup{{}, close_sock};
 
-        // Occupy the single worker with a partial HTTP header
-        std::intptr_t s1 = connect_loopback(port);
-        cleanup.fds.push_back(s1);
-        send_str(s1, "GET /search?q=!!! HTTP/1.1\r\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            default_security_manager().reset_rate_limits();
+            cleanup.fds.clear();
 
-        // Occupy the single pending queue slot (max_pending = 1)
-        std::intptr_t s2 = connect_loopback(port);
-        cleanup.fds.push_back(s2);
-        send_str(s2, "GET /search?q=!!! HTTP/1.1\r\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            // Deterministically occupy the single worker with a partial HTTP header
+            std::intptr_t s1 = connect_loopback(port);
+            cleanup.fds.push_back(s1);
+            send_str(s1, "GET /search?q=!!! HTTP/1.1\r\n");
+            TEST_CHECK(wait_until([&]() { return sat_srv.active_worker_count() == 1; }));
 
-        // Overflow requests must receive 503 with Retry-After: 1
-        for (int i = 0; i < 4; ++i) {
-            std::string busy = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            verify_http_wire(busy, "503 Service Unavailable");
-            TEST_CHECK(busy.find("Retry-After: 1\r\n") != std::string::npos);
-            TEST_CHECK(busy.find("server busy; pending request queue full") != std::string::npos);
+            // Deterministically occupy the single pending queue slot (max_pending = 1)
+            std::intptr_t s2 = connect_loopback(port);
+            cleanup.fds.push_back(s2);
+            send_str(s2, "GET /search?q=!!! HTTP/1.1\r\n");
+            TEST_CHECK(wait_until([&]() { return sat_srv.pending_count() == 1; }));
+
+            // Overflow requests must receive complete 503 with Retry-After: 1 (no TCP RST)
+            for (int i = 0; i < 6; ++i) {
+                std::string busy = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                verify_http_wire(busy, "503 Service Unavailable");
+                TEST_CHECK(busy.find("Retry-After: 1\r\n") != std::string::npos);
+                TEST_CHECK(busy.find("server busy; pending request queue full") != std::string::npos);
+            }
+
+            // Complete the two stalled partial requests and verify they finish cleanly
+            send_str(s1, "Host: localhost\r\n\r\n");
+            send_str(s2, "Host: localhost\r\n\r\n");
+            verify_http_wire(recv_all_and_close(s1), "200 OK");
+            cleanup.fds[0] = -1;
+            verify_http_wire(recv_all_and_close(s2), "200 OK");
+            cleanup.fds[1] = -1;
+            TEST_CHECK(wait_until([&]() {
+                return sat_srv.active_worker_count() == 0 && sat_srv.pending_count() == 0;
+            }));
+
+            // Server recovers and serves subsequent valid requests
+            std::string recovered = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            verify_http_wire(recovered, "200 OK");
         }
-
-        // Complete the two stalled partial requests and verify they finish cleanly
-        send_str(s1, "Host: localhost\r\n\r\n");
-        send_str(s2, "Host: localhost\r\n\r\n");
-        verify_http_wire(recv_all_and_close(s1), "200 OK");
-        cleanup.fds[0] = -1;
-        verify_http_wire(recv_all_and_close(s2), "200 OK");
-        cleanup.fds[1] = -1;
-
-        // Server recovers and serves subsequent valid requests
-        std::string recovered = exchange_once(port, "GET /search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        verify_http_wire(recovered, "200 OK");
 
         sat_srv.stop();
         TEST_CHECK(!sat_srv.is_running() && sat_srv.bound_port() == 0);
-        std::cout << "  [PASS] A. Queue saturation (503 Retry-After: 1) and post-overload recovery verified\n";
+        std::cout << "  [PASS] A. Deterministic queue saturation (3 cycles x 6 503 Retry-After: 1) & recovery verified\n";
     }
 
     // B. Slow-client timeout (408 Request Timeout) using HttpServer(2, 8, 80)
@@ -2195,7 +2274,7 @@ static void test_phase6_concurrency_and_reliability() {
                 req = "GET /search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n";
                 expected[i] = "500 Internal Server Error";
             } else {
-                req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                req = "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
                 expected[i] = "503 Service Unavailable";
             }
             threads.emplace_back([&, i, req]() {
@@ -2526,20 +2605,42 @@ static void test_e3_e4_live_supabase() {
         std::cout << "  [PASS] 6. Concurrent 4-thread PgConnectionPool queries verified\n";
     }
 
-    // 7. Live E4 HTTP endpoints (/health, /sources, /search) & concurrent worker pool over TCP
+    // 7. Live E4 HTTP endpoints (/api/public/*, /api/admin/*) & concurrent worker pool over TCP
     {
-        HttpResponse hh = handle_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        SecurityManager live_sec;
+        AdminAuthConfig live_adm;
+        live_adm.configured = true;
+        live_adm.username = "liveadmin";
+        std::string hash_err;
+        TEST_CHECK(hash_password_pbkdf2("LiveTestPass!99", live_adm.password_hash, hash_err, 10000));
+        live_adm.session_ttl_seconds = 3600;
+        live_sec.set_admin_config(live_adm);
+        std::string live_tok;
+        int live_ttl = 0;
+        std::string live_login_err;
+        TEST_CHECK(live_sec.login("liveadmin", "LiveTestPass!99", live_tok, live_ttl, live_login_err) == LoginResult::Success);
+        const std::string live_auth_hdr = "Authorization: Bearer " + live_tok + "\r\n";
+
+        HttpResponse unauth_hh = handle_http_request("GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
+        TEST_CHECK(unauth_hh.status == 401);
+
+        HttpResponse pub_hh = handle_http_request("GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
+        TEST_CHECK(pub_hh.status == 200);
+        TEST_CHECK(pub_hh.body.find("\"search_ready\":true") != std::string::npos);
+
+        HttpResponse hh = handle_http_request("GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n" + live_auth_hdr + "\r\n", nullptr, &live_sec);
         TEST_CHECK(hh.status == 200);
         TEST_CHECK(hh.body.find("\"e3_ready\":true") != std::string::npos);
         TEST_CHECK(hh.body.find("\"db_connected\":true") != std::string::npos);
 
-        HttpResponse hs = handle_http_request("GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        HttpResponse hs = handle_http_request("GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(hs.status == 200);
         TEST_CHECK(hs.body.find("\"Android\"") != std::string::npos);
         TEST_CHECK(hs.body.find("\"CustomApp\"") != std::string::npos);
 
         HttpResponse hr = handle_http_request(
-            "GET /search?q=database&limit=3&offset=0 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /api/admin/search?q=database&limit=3&offset=0 HTTP/1.1\r\nHost: localhost\r\n" + live_auth_hdr + "\r\n",
+            nullptr, &live_sec);
         TEST_CHECK(hr.status == 200);
         TEST_CHECK(hr.body.find("\"count\":3") != std::string::npos);
         TEST_CHECK(hr.body.find("\"total_matches\":7") != std::string::npos);
@@ -2548,44 +2649,45 @@ static void test_e3_e4_live_supabase() {
         // Phase 4 live E3-E4 delegation checks: severity normalization, source/component,
         // timestamp NULL boundary, pagination offset, and filter-only query
         HttpResponse h_warn = handle_http_request(
-            "GET /search?q=error&severity=WARNING HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=error&severity=WARNING HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(h_warn.status == 200 && h_warn.body.find("\"total_matches\":294") != std::string::npos);
         TEST_CHECK(h_warn.body.find("\"severity\":\"WARN\"") != std::string::npos);
 
         HttpResponse h_unk = handle_http_request(
-            "GET /search?q=database&severity=UNKNOWN HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=database&severity=UNKNOWN HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(h_unk.status == 200 && h_unk.body.find("\"total_matches\":2") != std::string::npos);
 
         HttpResponse h_src_inline = handle_http_request(
-            "GET /search?q=database&source=CustomApp%2FBackend HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=database&source=CustomApp%2FBackend HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         HttpResponse h_src_split = handle_http_request(
-            "GET /search?q=database&source=CustomApp&component=Backend HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=database&source=CustomApp&component=Backend HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(h_src_inline.status == 200 && h_src_inline.body.find("\"total_matches\":1") != std::string::npos);
         TEST_CHECK(h_src_split.status == 200 && h_src_split.body.find("\"total_matches\":1") != std::string::npos);
         TEST_CHECK(h_src_inline.body.find("CustomApp:1796019253") != std::string::npos);
         TEST_CHECK(h_src_split.body.find("CustomApp:1796019253") != std::string::npos);
 
         HttpResponse h_ts_incl = handle_http_request(
-            "GET /search?q=database&from=0&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=database&from=0&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         HttpResponse h_ts_excl = handle_http_request(
-            "GET /search?q=database&from=1&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=database&from=1&to=1494893381 HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(h_ts_incl.status == 200 && h_ts_incl.body.find("\"total_matches\":6") != std::string::npos);
         TEST_CHECK(h_ts_excl.status == 200 && h_ts_excl.body.find("\"total_matches\":4") != std::string::npos);
 
         HttpResponse h_page_oob = handle_http_request(
-            "GET /search?q=disk%20error&mode=or&limit=10&offset=10000 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /search?q=disk%20error&mode=or&limit=10&offset=10000 HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &live_sec);
         TEST_CHECK(h_page_oob.status == 200);
         TEST_CHECK(h_page_oob.body.find("\"count\":0") != std::string::npos);
         TEST_CHECK(h_page_oob.body.find("\"total_matches\":1719") != std::string::npos);
 
         HttpResponse h_filter_only = handle_http_request(
-            "GET /search?severity=WARN&source=CustomApp&limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            "GET /api/admin/search?severity=WARN&source=CustomApp&limit=5 HTTP/1.1\r\nHost: localhost\r\n" + live_auth_hdr + "\r\n",
+            nullptr, &live_sec);
         TEST_CHECK(h_filter_only.status == 200);
         TEST_CHECK(h_filter_only.body.find("\"tokens\":[]") != std::string::npos);
         TEST_CHECK(h_filter_only.body.find("\"count\":") != std::string::npos);
 
         // Concurrent live TCP requests against E4 HttpServer worker pool
-        HttpServer live_srv(4, 32);
+        HttpServer live_srv(4, 32, 5000, &live_sec);
         std::string srv_err;
         TEST_CHECK(live_srv.start_async(0, nullptr, srv_err));
         const int live_port = live_srv.bound_port();
@@ -2593,8 +2695,8 @@ static void test_e3_e4_live_supabase() {
             {"GET /search?q=database&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":7"},
             {"GET /search?q=error&severity=WARN&source=Hadoop HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":2"},
             {"GET /search?q=disk%20error&mode=or&limit=5 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_matches\":1719"},
-            {"GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sources\":["},
-            {"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"e3_ready\":true"}
+            {"GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sources\":["},
+            {"GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n" + live_auth_hdr + "\r\n", "\"e3_ready\":true"}
         };
         std::vector<std::thread> clients;
         std::vector<std::string> resps(http_cases.size());
@@ -2686,8 +2788,8 @@ static void test_e3_e4_live_supabase() {
                     req = "GET /search?q=error&severity=WARN&source=Hadoop HTTP/1.1\r\nHost: localhost\r\n\r\n";
                     expected_substr[i] = "\"total_matches\":2";
                 } else {
-                    req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
-                    expected_substr[i] = "\"e3_ready\":true";
+                    req = "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                    expected_substr[i] = "\"search_ready\":true";
                 }
                 burst_threads.emplace_back([&, i, req]() {
                     {
@@ -2990,6 +3092,928 @@ int main(int argc, char** argv) {
 
     // 12. E4 Phase 6: Concurrency, Overload Protection & Reliability Suite
     test_phase6_concurrency_and_reliability();
+
+    // 13. Security & Public/Admin API Phase 1 Suite
+    {
+        using namespace ls;
+        std::cout << ">>> Running Phase 1 Backend Security & API Test Suite...\n";
+
+        // 1. Password hashing & constant-time verification
+        {
+            std::string h1, h2, err;
+            TEST_CHECK(hash_password_pbkdf2("S3cureAdmin!Pass", h1, err, 10000) && err.empty());
+            TEST_CHECK(hash_password_pbkdf2("S3cureAdmin!Pass", h2, err, 10000) && err.empty());
+            TEST_CHECK(h1 != h2); // Unique random salts
+            TEST_CHECK(h1.rfind("pbkdf2_sha256$10000$", 0) == 0);
+            TEST_CHECK(verify_password_pbkdf2("S3cureAdmin!Pass", h1));
+            TEST_CHECK(verify_password_pbkdf2("S3cureAdmin!Pass", h2));
+            TEST_CHECK(!verify_password_pbkdf2("WrongPass!", h1));
+            TEST_CHECK(!verify_password_pbkdf2("", h1));
+            TEST_CHECK(!verify_password_pbkdf2("S3cureAdmin!Pass", "pbkdf2_sha256$1$00$00"));
+            TEST_CHECK(constant_time_equals("abc", "abc"));
+            TEST_CHECK(!constant_time_equals("abc", "abd"));
+            TEST_CHECK(!constant_time_equals("abc", "abcd"));
+            std::cout << "  [PASS] 1. PBKDF2-HMAC-SHA256 hashing & constant-time verification\n";
+        }
+
+        // 2. Unconfigured admin fails closed; no public registration endpoint exists
+        {
+            SecurityManager uncfg_sec;
+            AdminAuthConfig empty_cfg;
+            empty_cfg.configured = false;
+            empty_cfg.config_error = "administrator authentication is not configured";
+            uncfg_sec.set_admin_config(empty_cfg);
+
+            HttpResponse r_reg = handle_http_request(
+                "POST /api/auth/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &uncfg_sec);
+            TEST_CHECK(r_reg.status == 404);
+
+            HttpResponse r_login_uncfg = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 38\r\n\r\n{\"username\":\"admin\",\"password\":\"test\"}",
+                nullptr, &uncfg_sec);
+            TEST_CHECK(r_login_uncfg.status == 503);
+
+            HttpResponse r_sess = handle_http_request(
+                "GET /api/auth/session HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &uncfg_sec);
+            TEST_CHECK(r_sess.status == 200);
+            TEST_CHECK(r_sess.body.find("\"authenticated\":false") != std::string::npos);
+            TEST_CHECK(r_sess.body.find("\"configured\":false") != std::string::npos);
+
+            HttpResponse r_admin_deny = handle_http_request(
+                "GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &uncfg_sec);
+            TEST_CHECK(r_admin_deny.status == 401);
+            std::cout << "  [PASS] 2. Fail-closed unconfigured admin & absence of registration endpoint\n";
+        }
+
+        // 3. Env-based single admin auth, login, cookie + bearer session, logout, invalid credentials & brute-force limit
+        {
+            SecurityManager sec;
+            AdminAuthConfig cfg;
+            cfg.configured = true;
+            cfg.username = "root_admin";
+            std::string hash_err;
+            TEST_CHECK(hash_password_pbkdf2("TopSecret#2026", cfg.password_hash, hash_err, 10000));
+            cfg.session_ttl_seconds = 1800;
+            sec.set_admin_config(cfg);
+
+            PgConnectionPool bad_pool(1);
+            DbConfig bad_cfg;
+            bad_cfg.host = "127.0.0.1";
+            bad_cfg.port = "1";
+            bad_cfg.dbname = "postgres";
+            bad_cfg.user = "postgres";
+            bad_cfg.password = "wrong";
+            bad_cfg.sslmode = "disable";
+            bad_cfg.connect_timeout = "1";
+            bad_pool.configure(bad_cfg);
+
+            // Invalid credentials rejected cleanly with 401
+            const std::string bad_pw_body = "{\"username\":\"root_admin\",\"password\":\"WrongPassword!\"}";
+            HttpResponse r_bad_pw = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(bad_pw_body.size()) + "\r\n\r\n" + bad_pw_body,
+                &bad_pool, &sec, "10.1.1.5");
+            TEST_CHECK(r_bad_pw.status == 401);
+
+            const std::string bad_user_body = "{\"username\":\"other_user\",\"password\":\"TopSecret#2026\"}";
+            HttpResponse r_bad_user = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(bad_user_body.size()) + "\r\n\r\n" + bad_user_body,
+                &bad_pool, &sec, "10.1.1.5");
+            TEST_CHECK(r_bad_user.status == 401);
+
+            // Successful login sets HttpOnly SameSite=Lax cookie without exposing raw token in JSON by default
+            const std::string ok_body = "{\"username\":\"root_admin\",\"password\":\"TopSecret#2026\"}";
+            HttpResponse r_ok = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(ok_body.size()) + "\r\n\r\n" + ok_body,
+                &bad_pool, &sec, "10.1.1.6");
+            TEST_CHECK(r_ok.status == 200);
+            TEST_CHECK(r_ok.body.find("\"authenticated\":true") != std::string::npos);
+            TEST_CHECK(r_ok.body.find("\"token\"") == std::string::npos);
+            TEST_CHECK(r_ok.body.find("\"csrf_token\":\"") != std::string::npos);
+            TEST_CHECK(r_ok.cors_credentials && r_ok.cors_origin == "http://localhost:3000");
+            TEST_CHECK(r_ok.set_cookie.find("HttpOnly") != std::string::npos);
+            TEST_CHECK(r_ok.set_cookie.find("SameSite=Lax") != std::string::npos);
+            TEST_CHECK(r_ok.set_cookie.find("; Secure") == std::string::npos);
+
+            const std::string ck_prefix = "logsearch_admin_session=";
+            const auto tok_pos = r_ok.set_cookie.find(ck_prefix);
+            TEST_CHECK(tok_pos != std::string::npos);
+            const auto tok_end = r_ok.set_cookie.find(';', tok_pos + ck_prefix.size());
+            const std::string tok = r_ok.set_cookie.substr(
+                tok_pos + ck_prefix.size(), tok_end - (tok_pos + ck_prefix.size()));
+            TEST_CHECK(tok.size() == 64);
+
+            // Session endpoint validates cookie & bearer
+            HttpResponse r_sess_cookie = handle_http_request(
+                "GET /api/auth/session HTTP/1.1\r\nHost: localhost\r\nCookie: logsearch_admin_session=" + tok + "\r\n\r\n",
+                &bad_pool, &sec);
+            TEST_CHECK(r_sess_cookie.status == 200 && r_sess_cookie.body.find("\"authenticated\":true") != std::string::npos);
+
+            // Unauthorized admin endpoints all reject with 401
+            const std::vector<std::string> unauth_admin_reqs = {
+                "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /sources HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/admin/sources HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/admin/search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/admin/engine/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "POST /api/admin/e1/produce HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                "POST /api/admin/e2/index HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            };
+            for (const auto& req : unauth_admin_reqs) {
+                TEST_CHECK(handle_http_request(req, &bad_pool, &sec).status == 401);
+            }
+
+            // Logout requires Content-Type: application/json, invalidates token & clears cookie
+            TEST_CHECK(handle_http_request(
+                "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\n\r\n",
+                &bad_pool, &sec).status == 400);
+
+            HttpResponse r_logout = handle_http_request(
+                "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok +
+                "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                &bad_pool, &sec);
+            TEST_CHECK(r_logout.status == 200);
+            TEST_CHECK(r_logout.set_cookie.find("Max-Age=0") != std::string::npos);
+            TEST_CHECK(handle_http_request(
+                "GET /api/admin/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\n\r\n",
+                &bad_pool, &sec).status == 401);
+
+            // Brute-force login rate limit -> 429 Too Many Requests + Retry-After
+            sec.set_login_rate_limit(3, 60);
+            for (int i = 0; i < 3; ++i) {
+                HttpResponse r_try = handle_http_request(
+                    "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(bad_pw_body.size()) + "\r\n\r\n" + bad_pw_body,
+                    &bad_pool, &sec, "10.9.9.9");
+                TEST_CHECK(r_try.status == 401);
+            }
+            HttpResponse r_429 = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(bad_pw_body.size()) + "\r\n\r\n" + bad_pw_body,
+                &bad_pool, &sec, "10.9.9.9");
+            TEST_CHECK(r_429.status == 429 && r_429.retry_after_seconds > 0);
+            std::cout << "  [PASS] 3. Admin login, cookie/bearer sessions, logout invalidation, 401 protection & 429 login limit\n";
+        }
+
+        // 4. Public search validation, max limits, rate limiting & sensitive data redaction
+        {
+            SecurityManager pub_sec;
+            pub_sec.set_public_rate_limit(4, 60);
+
+            TEST_CHECK(handle_http_request(
+                "GET /api/public/search?q=err&limit=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &pub_sec, "10.2.2.1").status == 400);
+            TEST_CHECK(handle_http_request(
+                "GET /api/public/search?q=err&limit=101 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &pub_sec, "10.2.2.1").status == 400);
+            TEST_CHECK(handle_http_request(
+                "GET /api/public/search?q=" + std::string(600, 'x') + " HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &pub_sec, "10.2.2.1").status == 400);
+            HttpResponse pub_ok = handle_http_request(
+                "GET /api/public/search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &pub_sec, "10.2.2.1");
+            TEST_CHECK(pub_ok.status == 200);
+            TEST_CHECK(pub_ok.body.find("\"limit\":20") != std::string::npos);
+
+            // 5th request from same IP trips public rate limiter (429 + Retry-After)
+            HttpResponse pub_429 = handle_http_request(
+                "GET /api/public/search?q=!!! HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &pub_sec, "10.2.2.1");
+            TEST_CHECK(pub_429.status == 429 && pub_429.retry_after_seconds > 0);
+
+            // Redaction coverage for passwords, tokens, URL creds, private keys, JWTs, API keys & PII
+            const std::string sample =
+                "Login failed password=MySecret99! api_key=\"AIzaSyDummyKey1234567890abcd\" "
+                "Authorization: Bearer tok_secret_987654 db=postgres://admin:SupaPass@db.host:5432/pg "
+                "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature123456 "
+                "ghp=ghp_1234567890abcdef1234567890 "
+                "email=alice.dev@example.com ssn=123-45-6789 phone=+1-555-234-5678 "
+                "pid=1702 ts=1700000010 host=10.0.0.5";
+            const std::string redacted = redact_sensitive_text(sample);
+            TEST_CHECK(redacted.find("MySecret99!") == std::string::npos);
+            TEST_CHECK(redacted.find("AIzaSyDummyKey1234567890abcd") == std::string::npos);
+            TEST_CHECK(redacted.find("tok_secret_987654") == std::string::npos);
+            TEST_CHECK(redacted.find("SupaPass") == std::string::npos);
+            TEST_CHECK(redacted.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
+            TEST_CHECK(redacted.find("ghp_1234567890abcdef") == std::string::npos);
+            TEST_CHECK(redacted.find("alice.dev@example.com") == std::string::npos);
+            TEST_CHECK(redacted.find("123-45-6789") == std::string::npos);
+            TEST_CHECK(redacted.find("555-234-5678") == std::string::npos);
+            TEST_CHECK(redacted.find("pid=1702") != std::string::npos);
+            TEST_CHECK(redacted.find("ts=1700000010") != std::string::npos);
+            TEST_CHECK(redacted.find("10.0.0.5") != std::string::npos);
+
+            const std::string pem =
+                "prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- suffix";
+            const std::string pem_red = redact_sensitive_text(pem);
+            TEST_CHECK(pem_red.find("MIIEpAIBAAKCAQEA") == std::string::npos);
+            TEST_CHECK(pem_red.find("[REDACTED_PRIVATE_KEY]") != std::string::npos);
+
+            // Compound keys, quoted keys, XML tags, percent-encoded delimiters & prefixed tokens
+            const std::string bypass_samples =
+                "user_password=CompSecret1 custom_token=TokVal2 db-secret=DbSec3 "
+                "x_custom_api_key=\"KeyVal4\" 'password':'SingleQ5' \"user_password\": \"JsonQ6\" "
+                "<password>XmlPass7</password> <ns:db_secret>XmlNs8</ns:db_secret> "
+                "user_password%3DPctPass9%26safe=ok token%3APctTok10 "
+                "key_ghp_1234567890abcdef1234 tok-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature123456 "
+                "primary_key=42 bypass=false pass_count=3";
+            const std::string bypass_red = redact_sensitive_text(bypass_samples);
+            TEST_CHECK(bypass_red.find("CompSecret1") == std::string::npos);
+            TEST_CHECK(bypass_red.find("TokVal2") == std::string::npos);
+            TEST_CHECK(bypass_red.find("DbSec3") == std::string::npos);
+            TEST_CHECK(bypass_red.find("KeyVal4") == std::string::npos);
+            TEST_CHECK(bypass_red.find("SingleQ5") == std::string::npos);
+            TEST_CHECK(bypass_red.find("JsonQ6") == std::string::npos);
+            TEST_CHECK(bypass_red.find("XmlPass7") == std::string::npos);
+            TEST_CHECK(bypass_red.find("XmlNs8") == std::string::npos);
+            TEST_CHECK(bypass_red.find("<password>[REDACTED]</password>") != std::string::npos);
+            TEST_CHECK(bypass_red.find("<ns:db_secret>[REDACTED]</ns:db_secret>") != std::string::npos);
+            TEST_CHECK(bypass_red.find("PctPass9") == std::string::npos);
+            TEST_CHECK(bypass_red.find("%26safe=ok") != std::string::npos);
+            TEST_CHECK(bypass_red.find("PctTok10") == std::string::npos);
+            TEST_CHECK(bypass_red.find("ghp_1234567890abcdef") == std::string::npos);
+            TEST_CHECK(bypass_red.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
+            TEST_CHECK(bypass_red.find("primary_key=42") != std::string::npos);
+            TEST_CHECK(bypass_red.find("bypass=false") != std::string::npos);
+            TEST_CHECK(bypass_red.find("pass_count=3") != std::string::npos);
+            std::cout << "  [PASS] 4. Public search limits, 429 rate limiting & sensitive data redaction (incl. bypass fixes)\n";
+        }
+
+        // 5. End-to-end TCP POST login + supported E1/E2/E5 admin endpoints in isolated temp dir
+        {
+            const std::string temp_dir = "unit_test_phase1_admin_data";
+            std::filesystem::remove_all(temp_dir);
+
+            SecurityManager wire_sec;
+            AdminAuthConfig wire_cfg;
+            wire_cfg.configured = true;
+            wire_cfg.username = "opsadmin";
+            std::string hash_err;
+            TEST_CHECK(hash_password_pbkdf2("WireOps#2026", wire_cfg.password_hash, hash_err, 10000));
+            wire_cfg.session_ttl_seconds = 3600;
+            wire_sec.set_admin_config(wire_cfg);
+            wire_sec.set_local_data_dir(temp_dir);
+
+            PgConnectionPool bad_pool(1);
+            DbConfig bad_cfg;
+            bad_cfg.host = "127.0.0.1";
+            bad_cfg.port = "1";
+            bad_cfg.dbname = "postgres";
+            bad_cfg.user = "postgres";
+            bad_cfg.password = "wrong";
+            bad_cfg.sslmode = "disable";
+            bad_cfg.connect_timeout = "1";
+            bad_pool.configure(bad_cfg);
+
+            HttpServer wire_srv(2, 16, 2000, &wire_sec);
+            std::string srv_err;
+            TEST_CHECK(wire_srv.start_async(0, &bad_pool, srv_err));
+            const int port = wire_srv.bound_port();
+
+            auto send_tcp = [port](const std::string& raw) -> std::string {
+#ifdef _WIN32
+                WSADATA wsa{};
+                WSAStartup(MAKEWORD(2, 2), &wsa);
+                SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s != INVALID_SOCKET);
+#else
+                int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s >= 0);
+#endif
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(static_cast<unsigned short>(port));
+                TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                ::send(s, raw.data(), static_cast<int>(raw.size()), 0);
+                std::string resp;
+                char buf[4096];
+                for (;;) {
+                    int n = ::recv(s, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    resp.append(buf, static_cast<std::size_t>(n));
+                }
+#ifdef _WIN32
+                closesocket(s);
+                WSACleanup();
+#else
+                ::close(s);
+#endif
+                return resp;
+            };
+
+            const std::string login_json = "{\"username\":\"opsadmin\",\"password\":\"WireOps#2026\"}";
+            const std::string login_resp = send_tcp(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(login_json.size()) + "\r\n\r\n" + login_json);
+            TEST_CHECK(login_resp.find("HTTP/1.1 200 OK") == 0);
+            TEST_CHECK(login_resp.find("\"token\"") == std::string::npos);
+            const std::string ck_prefix = "Set-Cookie: logsearch_admin_session=";
+            const auto tpos = login_resp.find(ck_prefix);
+            TEST_CHECK(tpos != std::string::npos);
+            const auto tend = login_resp.find(';', tpos + ck_prefix.size());
+            const std::string tok = login_resp.substr(tpos + ck_prefix.size(), tend - (tpos + ck_prefix.size()));
+            TEST_CHECK(tok.size() == 64);
+            const auto cpos = login_resp.find("\"csrf_token\":\"");
+            TEST_CHECK(cpos != std::string::npos);
+            const auto cend = login_resp.find('"', cpos + 14);
+            const std::string csrf = login_resp.substr(cpos + 14, cend - (cpos + 14));
+
+            // Oversized POST body rejected with 413
+            const std::string too_big = send_tcp(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 20000\r\n\r\n{}");
+            TEST_CHECK(too_big.find("HTTP/1.1 413 Payload Too Large") == 0);
+
+            // Admin E1 produce -> E2 build -> E5 recover -> engine status using HttpOnly cookie + CSRF token
+            const std::string p_body = "{\"count\":25,\"producer_id\":3}";
+            const std::string p_resp = send_tcp(
+                "POST /api/admin/e1/produce HTTP/1.1\r\nHost: localhost\r\nCookie: logsearch_admin_session=" + tok +
+                "\r\nX-CSRF-Token: " + csrf +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(p_body.size()) + "\r\n\r\n" + p_body);
+            TEST_CHECK(p_resp.find("HTTP/1.1 200 OK") == 0 && p_resp.find("\"count\":25") != std::string::npos);
+
+            const std::string i_body = "{\"mode\":\"build\"}";
+            const std::string i_resp = send_tcp(
+                "POST /api/admin/e2/index HTTP/1.1\r\nHost: localhost\r\nCookie: logsearch_admin_session=" + tok +
+                "\r\nX-CSRF-Token: " + csrf +
+                "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(i_body.size()) + "\r\n\r\n" + i_body);
+            TEST_CHECK(i_resp.find("HTTP/1.1 200 OK") == 0 && i_resp.find("\"indexed_records\":25") != std::string::npos);
+
+            const std::string rec_resp = send_tcp(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nCookie: logsearch_admin_session=" + tok +
+                "\r\nX-CSRF-Token: " + csrf +
+                "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            TEST_CHECK(rec_resp.find("HTTP/1.1 200 OK") == 0 && rec_resp.find("\"engine\":\"E5\"") != std::string::npos);
+
+            const std::string st_resp = send_tcp(
+                "GET /api/admin/engine/status HTTP/1.1\r\nHost: localhost\r\nCookie: logsearch_admin_session=" + tok + "\r\n\r\n");
+            TEST_CHECK(st_resp.find("HTTP/1.1 200 OK") == 0);
+            TEST_CHECK(st_resp.find("\"indexed_records\":25") != std::string::npos);
+            TEST_CHECK(st_resp.find("\"http_postgres_ingestion\":false") != std::string::npos);
+
+            // Concurrent admin E1/E2/E5 & status calls serialize safely over shared local_data_dir
+            wire_sec.set_admin_rate_limit(500, 60);
+            std::vector<std::thread> ops_threads;
+            std::vector<std::string> ops_resps(8);
+            for (int ti = 0; ti < 8; ++ti) {
+                ops_threads.emplace_back([&, ti]() {
+                    if (ti % 4 == 0) {
+                        const std::string pb = "{\"count\":5,\"producer_id\":" + std::to_string(ti + 1) + "}";
+                        ops_resps[ti] = send_tcp(
+                            "POST /api/admin/e1/produce HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok +
+                            "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(pb.size()) + "\r\n\r\n" + pb);
+                    } else if (ti % 4 == 1) {
+                        const std::string ib = "{\"mode\":\"update\"}";
+                        ops_resps[ti] = send_tcp(
+                            "POST /api/admin/e2/index HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok +
+                            "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ib.size()) + "\r\n\r\n" + ib);
+                    } else if (ti % 4 == 2) {
+                        ops_resps[ti] = send_tcp(
+                            "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok +
+                            "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+                    } else {
+                        ops_resps[ti] = send_tcp(
+                            "GET /api/admin/engine/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\n\r\n");
+                    }
+                });
+            }
+            for (auto& ot : ops_threads) ot.join();
+            for (int ti = 0; ti < 8; ++ti) {
+                TEST_CHECK(ops_resps[ti].find("HTTP/1.1 200 OK") == 0);
+            }
+
+            // Incomplete HTTP headers on clean client EOF must return 400 Bad Request
+            {
+#ifdef _WIN32
+                WSADATA wsa{};
+                WSAStartup(MAKEWORD(2, 2), &wsa);
+                SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s != INVALID_SOCKET);
+#else
+                int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                TEST_CHECK(s >= 0);
+#endif
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(static_cast<unsigned short>(port));
+                TEST_CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                const std::string partial = "GET /search?q=partial HTTP/1.1\r\nHost: localhost\r\n";
+                ::send(s, partial.data(), static_cast<int>(partial.size()), 0);
+#ifdef _WIN32
+                ::shutdown(s, SD_SEND);
+#else
+                ::shutdown(s, SHUT_WR);
+#endif
+                std::string eof_resp;
+                char buf[4096];
+                for (;;) {
+                    int n = ::recv(s, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    eof_resp.append(buf, static_cast<std::size_t>(n));
+                }
+#ifdef _WIN32
+                closesocket(s);
+                WSACleanup();
+#else
+                ::close(s);
+#endif
+                TEST_CHECK(eof_resp.find("HTTP/1.1 400 Bad Request") == 0);
+                TEST_CHECK(eof_resp.find("incomplete HTTP request headers") != std::string::npos);
+            }
+
+            wire_srv.stop();
+            std::filesystem::remove_all(temp_dir);
+            std::cout << "  [PASS] 5. TCP POST auth, 413 payload limit, concurrent E1/E2/E5 serialization & incomplete header 400\n";
+        }
+
+        // 7. Explicit CORS origin allowlisting, CSRF protection & POST Content-Type enforcement
+        {
+            SecurityManager csrf_sec;
+            AdminAuthConfig cfg;
+            cfg.configured = true;
+            cfg.username = "csrfadmin";
+            std::string hash_err;
+            TEST_CHECK(hash_password_pbkdf2("CsrfPass#2026!", cfg.password_hash, hash_err, 10000));
+            cfg.session_ttl_seconds = 1800;
+            csrf_sec.set_admin_config(cfg);
+            csrf_sec.set_allowed_origins({"http://localhost:3000", "https://admin.example.com"});
+
+            const std::string data_dir = "unit_test_phase1_csrf_data";
+            std::filesystem::remove_all(data_dir);
+            csrf_sec.set_local_data_dir(data_dir);
+
+            // Trusted vs untrusted OPTIONS preflight
+            HttpResponse opt_ok = handle_http_request(
+                "OPTIONS /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: https://admin.example.com\r\n\r\n",
+                nullptr, &csrf_sec);
+            TEST_CHECK(opt_ok.status == 204 && opt_ok.cors_credentials &&
+                       opt_ok.cors_origin == "https://admin.example.com");
+
+            HttpResponse opt_untrusted_port = handle_http_request(
+                "OPTIONS /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:9999\r\n\r\n",
+                nullptr, &csrf_sec);
+            TEST_CHECK(opt_untrusted_port.status == 204 && !opt_untrusted_port.cors_credentials &&
+                       opt_untrusted_port.cors_origin.empty());
+
+            // Login from untrusted origin rejected with 403
+            const std::string login_body = "{\"username\":\"csrfadmin\",\"password\":\"CsrfPass#2026!\"}";
+            HttpResponse login_evil = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:9999\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(login_body.size()) + "\r\n\r\n" + login_body,
+                nullptr, &csrf_sec);
+            TEST_CHECK(login_evil.status == 403);
+
+            // Login from trusted origin returns cookie + csrf_token (and no raw token in JSON)
+            HttpResponse login_ok = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(login_body.size()) + "\r\n\r\n" + login_body,
+                nullptr, &csrf_sec);
+            TEST_CHECK(login_ok.status == 200 && login_ok.cors_credentials);
+            TEST_CHECK(login_ok.body.find("\"token\"") == std::string::npos);
+            const std::string ck_prefix = "logsearch_admin_session=";
+            const auto tpos = login_ok.set_cookie.find(ck_prefix);
+            TEST_CHECK(tpos != std::string::npos);
+            const auto tend = login_ok.set_cookie.find(';', tpos + ck_prefix.size());
+            const std::string tok = login_ok.set_cookie.substr(tpos + ck_prefix.size(), tend - (tpos + ck_prefix.size()));
+            const auto cpos = login_ok.body.find("\"csrf_token\":\"");
+            TEST_CHECK(cpos != std::string::npos);
+            const auto cend = login_ok.body.find('"', cpos + 14);
+            const std::string csrf_tok = login_ok.body.substr(cpos + 14, cend - (cpos + 14));
+            TEST_CHECK(csrf_tok.size() == 64);
+
+            // Cookie-authenticated POST without Content-Type: application/json rejected (400)
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: " + csrf_tok + "\r\n\r\n",
+                nullptr, &csrf_sec).status == 400);
+
+            // Cookie-authenticated POST without X-CSRF-Token rejected (403)
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 403);
+
+            // Cookie-authenticated POST with wrong X-CSRF-Token rejected (403)
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: wrong_csrf_token\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 403);
+
+            // Cookie-authenticated POST from untrusted Origin/Referer rejected (403) even with CSRF token
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.com\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: " + csrf_tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 403);
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nReferer: http://localhost:9999/attack\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: " + csrf_tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 403);
+
+            // Cookie-authenticated POST with valid X-CSRF-Token and trusted Origin succeeds (200)
+            TEST_CHECK(handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: " + csrf_tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 200);
+
+            // Cookie-authenticated logout without CSRF token rejected (403); with CSRF token succeeds (200)
+            TEST_CHECK(handle_http_request(
+                "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 403);
+            TEST_CHECK(handle_http_request(
+                "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" +
+                tok + "\r\nX-CSRF-Token: " + csrf_tok + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                nullptr, &csrf_sec).status == 200);
+
+            std::filesystem::remove_all(data_dir);
+            std::cout << "  [PASS] 7. Trusted-origin CORS, Origin/Referer/CSRF protection & JSON Content-Type enforcement\n";
+        }
+
+        // 6. Environment-based administrator provisioning via ADMIN_USERNAME / ADMIN_PASSWORD_HASH / TTL
+        {
+            struct EnvGuard {
+                std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
+                void set(const char* name, const char* value) {
+                    bool existed = false;
+                    for (const auto& entry : saved) {
+                        if (entry.first == name) { existed = true; break; }
+                    }
+                    if (!existed) {
+                        const char* cur = std::getenv(name);
+                        saved.push_back({name, {cur != nullptr, cur ? std::string(cur) : std::string()}});
+                    }
+#ifdef _WIN32
+                    _putenv_s(name, value ? value : "");
+#else
+                    if (value) setenv(name, value, 1);
+                    else unsetenv(name);
+#endif
+                }
+                ~EnvGuard() {
+                    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+#ifdef _WIN32
+                        _putenv_s(it->first.c_str(), it->second.first ? it->second.second.c_str() : "");
+#else
+                        if (it->second.first) setenv(it->first.c_str(), it->second.second.c_str(), 1);
+                        else unsetenv(it->first.c_str());
+#endif
+                    }
+                }
+            } env_guard;
+
+            std::string generated_hash, hash_err;
+            TEST_CHECK(hash_password_pbkdf2("EnvProv#2026!", generated_hash, hash_err, 10000));
+            env_guard.set("ADMIN_USERNAME", "env_admin");
+            env_guard.set("ADMIN_PASSWORD_HASH", generated_hash.c_str());
+            env_guard.set("ADMIN_SESSION_TTL_SECONDS", "900");
+
+            AdminAuthConfig env_cfg;
+            TEST_CHECK(load_admin_auth_config(env_cfg));
+            TEST_CHECK(env_cfg.configured && env_cfg.username == "env_admin" && env_cfg.session_ttl_seconds == 900);
+
+            SecurityManager env_sec;
+            std::string tok, lerr;
+            int ttl = 0;
+            TEST_CHECK(env_sec.login("env_admin", "EnvProv#2026!", tok, ttl, lerr) == LoginResult::Success);
+            TEST_CHECK(ttl == 900 && env_sec.validate_session(tok).valid);
+
+            env_guard.set("ADMIN_SESSION_TTL_SECONDS", "15");
+            AdminAuthConfig bad_ttl_cfg;
+            TEST_CHECK(!load_admin_auth_config(bad_ttl_cfg));
+
+            env_guard.set("ADMIN_SESSION_TTL_SECONDS", "900");
+            env_guard.set("ADMIN_PASSWORD_HASH", "not_a_valid_hash");
+            AdminAuthConfig bad_hash_cfg;
+            TEST_CHECK(!load_admin_auth_config(bad_hash_cfg));
+
+            // Configurable ADMIN_COOKIE_SECURE=true & ADMIN_ALLOW_JSON_TOKEN=true
+            env_guard.set("ADMIN_PASSWORD_HASH", generated_hash.c_str());
+            env_guard.set("ADMIN_COOKIE_SECURE", "true");
+            env_guard.set("ADMIN_ALLOW_JSON_TOKEN", "true");
+            AdminAuthConfig https_cfg;
+            TEST_CHECK(load_admin_auth_config(https_cfg) && https_cfg.secure_cookies && https_cfg.allow_json_token);
+
+            const std::string https_login_body = "{\"username\":\"env_admin\",\"password\":\"EnvProv#2026!\"}";
+            HttpResponse r_https_login = handle_http_request(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(https_login_body.size()) + "\r\n\r\n" + https_login_body,
+                nullptr, &env_sec);
+            TEST_CHECK(r_https_login.status == 200);
+            TEST_CHECK(r_https_login.set_cookie.find("; Secure") != std::string::npos);
+            TEST_CHECK(r_https_login.body.find("\"token\":\"") != std::string::npos);
+
+            env_guard.set("ADMIN_COOKIE_SECURE", "maybe");
+            AdminAuthConfig bad_sec_cfg;
+            TEST_CHECK(!load_admin_auth_config(bad_sec_cfg));
+            std::cout << "  [PASS] 6. Env-based admin provisioning, Secure cookies, opt-in JSON token & validation\n";
+        }
+
+        // 8. Public search secret-existence oracle prevention
+        {
+            SecurityManager oracle_sec;
+
+            // Secret/PII-shaped search queries short-circuit without leaking existence or hitting DB
+            const std::vector<std::string> secret_probes = {
+                "GET /api/public/search?q=alice@example.com HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/public/search?q=password%3DTopSecret99 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/public/search?q=123-45-6789 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET /api/public/search?q=ghp_1234567890abcdef123456 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            };
+            for (const auto& probe : secret_probes) {
+                HttpResponse pr = handle_http_request(probe, nullptr, &oracle_sec);
+                TEST_CHECK(pr.status == 200);
+                TEST_CHECK(pr.body.find("\"count\":0") != std::string::npos);
+                TEST_CHECK(pr.body.find("\"total_matches\":0") != std::string::npos);
+            }
+
+            // Post-redaction verification suppresses matches where query token only existed inside redacted secret
+            QueryResult secret_qr;
+            secret_qr.normalized_query.term = "mysecret99";
+            secret_qr.normalized_query.mode = MatchMode::AND;
+            secret_qr.normalized_query.limit = 20;
+            secret_qr.tokens = {"mysecret99"};
+            secret_qr.total_matches = 1;
+            LogRecord rec_with_secret(10, 1700000010, "ERROR", "AuthService/Login",
+                                      "Login failed password=MySecret99! for alice@example.com");
+            rec_with_secret.record_id = "AuthService:10";
+            rec_with_secret.source_dataset = "AuthService";
+            rec_with_secret.component = "Login";
+            rec_with_secret.event_id = "E10";
+            secret_qr.records.push_back(rec_with_secret);
+            filter_public_query_result(secret_qr);
+            TEST_CHECK(secret_qr.records.empty() && secret_qr.total_matches == 0);
+
+            // Non-secret search on the same record still returns redacted match and preserves event_id verbatim
+            QueryResult visible_qr;
+            visible_qr.normalized_query.term = "login failed";
+            visible_qr.normalized_query.mode = MatchMode::AND;
+            visible_qr.normalized_query.limit = 20;
+            visible_qr.tokens = {"login", "failed"};
+            visible_qr.total_matches = 1;
+            visible_qr.records.push_back(rec_with_secret);
+            filter_public_query_result(visible_qr);
+            TEST_CHECK(visible_qr.records.size() == 1 && visible_qr.total_matches == 1);
+            TEST_CHECK(visible_qr.records[0].message.find("MySecret99!") == std::string::npos);
+            TEST_CHECK(visible_qr.records[0].message.find("alice@example.com") == std::string::npos);
+            TEST_CHECK(visible_qr.records[0].message.find("password=[REDACTED]") != std::string::npos);
+            TEST_CHECK(visible_qr.records[0].event_id == "E10");
+
+            // Paginated suppressed secret matches do not leak hidden total_matches count
+            QueryResult paged_qr;
+            paged_qr.normalized_query.term = "alice";
+            paged_qr.normalized_query.mode = MatchMode::AND;
+            paged_qr.normalized_query.limit = 10;
+            paged_qr.normalized_query.offset = 0;
+            paged_qr.tokens = {"alice"};
+            paged_qr.total_matches = 42;
+            paged_qr.records.push_back(rec_with_secret);
+            filter_public_query_result(paged_qr);
+            TEST_CHECK(paged_qr.records.empty() && paged_qr.total_matches == 0);
+
+            // Standalone filter_public_query_result must not trust unverified total_matches on truncated multi-term OR slice
+            QueryResult trunc_or;
+            trunc_or.normalized_query.term = "login mysecret99";
+            trunc_or.normalized_query.mode = MatchMode::OR;
+            trunc_or.normalized_query.limit = 2;
+            trunc_or.normalized_query.offset = 0;
+            trunc_or.tokens = {"login", "mysecret99"};
+            trunc_or.total_matches = 30;
+            LogRecord pub_rec1(1, 1700000001, "INFO", "AuthService/Login", "User login succeeded");
+            pub_rec1.record_id = "AuthService:1";
+            pub_rec1.source_dataset = "AuthService";
+            pub_rec1.component = "Login";
+            pub_rec1.event_id = "E1";
+            LogRecord pub_rec2 = pub_rec1;
+            pub_rec2.id = 2;
+            pub_rec2.record_id = "AuthService:2";
+            trunc_or.records = {pub_rec1, pub_rec2};
+            filter_public_query_result(trunc_or);
+            TEST_CHECK(trunc_or.records.size() == 2 && trunc_or.total_matches == 2);
+
+            // Multi-page execute_public_search regression:
+            // 1) Page 1 all public, later pages all secret-only -> total_matches & pages match public-only baseline
+            {
+                std::vector<LogRecord> dataset;
+                for (int i = 1; i <= 15; ++i) {
+                    LogRecord r(static_cast<std::uint64_t>(i), 1700000000 + i, "INFO", "AuthService/Login",
+                                "User login completed cleanly");
+                    r.record_id = "AuthService:" + std::to_string(i);
+                    r.source_dataset = "AuthService";
+                    r.component = "Login";
+                    r.event_id = "E1";
+                    dataset.push_back(std::move(r));
+                }
+                for (int i = 16; i <= 30; ++i) {
+                    LogRecord r(static_cast<std::uint64_t>(i), 1700000000 + i, "ERROR", "AuthService/Audit",
+                                "Failure with user_password=MySecret99!");
+                    r.record_id = "AuthService:" + std::to_string(i);
+                    r.source_dataset = "AuthService";
+                    r.component = "Audit";
+                    r.event_id = "E2";
+                    dataset.push_back(std::move(r));
+                }
+
+                auto fake_e3 = [&](const Query& fq, QueryResult& fres, std::string& ferr) -> bool {
+                    ferr.clear();
+                    if (!fq.severity.empty() && !is_valid_severity(fq.severity)) {
+                        ferr = "invalid severity filter";
+                        return false;
+                    }
+                    fres = QueryResult{};
+                    fres.normalized_query = fq;
+                    fres.tokens = tokenize(fq.term);
+                    std::vector<LogRecord> matched;
+                    for (const auto& rec : dataset) {
+                        const auto rtoks = tokenize(rec.message + " " + rec.source + " " + rec.component);
+                        std::unordered_set<std::string> rset(rtoks.begin(), rtoks.end());
+                        bool ok = true;
+                        if (!fres.tokens.empty()) {
+                            if (fq.mode == MatchMode::AND) {
+                                for (const auto& t : fres.tokens) {
+                                    if (rset.find(t) == rset.end()) { ok = false; break; }
+                                }
+                            } else {
+                                ok = false;
+                                for (const auto& t : fres.tokens) {
+                                    if (rset.find(t) != rset.end()) { ok = true; break; }
+                                }
+                            }
+                        }
+                        if (ok) matched.push_back(rec);
+                    }
+                    fres.total_matches = matched.size();
+                    const std::size_t off = fq.offset > 0 ? static_cast<std::size_t>(fq.offset) : 0;
+                    const std::size_t lim = fq.limit > 0 ? static_cast<std::size_t>(fq.limit) : matched.size();
+                    for (std::size_t k = off; k < matched.size() && fres.records.size() < lim; ++k) {
+                        fres.records.push_back(matched[k]);
+                    }
+                    return true;
+                };
+
+                for (const int off : {0, 10, 20}) {
+                    Query q_base;
+                    q_base.term = "login";
+                    q_base.mode = MatchMode::OR;
+                    q_base.limit = 10;
+                    q_base.offset = off;
+
+                    Query q_probe;
+                    q_probe.term = "login MySecret99";
+                    q_probe.mode = MatchMode::OR;
+                    q_probe.limit = 10;
+                    q_probe.offset = off;
+
+                    QueryResult r_base, r_probe;
+                    std::string err1, err2;
+                    TEST_CHECK(execute_public_search(q_base, fake_e3, r_base, err1));
+                    TEST_CHECK(execute_public_search(q_probe, fake_e3, r_probe, err2));
+                    TEST_CHECK(r_base.total_matches == 15 && r_probe.total_matches == 15);
+                    TEST_CHECK(r_base.records.size() == r_probe.records.size());
+                    TEST_CHECK(r_base.normalized_query.limit == 10 && r_base.normalized_query.offset == off);
+                    TEST_CHECK(r_probe.normalized_query.limit == 10 && r_probe.normalized_query.offset == off);
+                    for (std::size_t k = 0; k < r_base.records.size(); ++k) {
+                        TEST_CHECK(r_base.records[k].record_id == r_probe.records[k].record_id);
+                        TEST_CHECK(r_probe.records[k].event_id == "E1");
+                    }
+                }
+            }
+
+            // 2) Interleaved mixed public/secret records & multi-chunk legitimate OR pagination (>1000 rows)
+            {
+                std::vector<LogRecord> mixed;
+                for (int i = 1; i <= 7; ++i) {
+                    const bool is_secret_only = (i == 2 || i == 4 || i == 7);
+                    LogRecord r(static_cast<std::uint64_t>(i), 1700000100 + i, "INFO", "App/Core",
+                                is_secret_only ? "secret_token=HiddenTok88" : "login event ok");
+                    r.record_id = "App:" + std::to_string(i);
+                    r.source_dataset = "App";
+                    r.component = "Core";
+                    r.event_id = "E7";
+                    mixed.push_back(std::move(r));
+                }
+                auto fake_mixed = [&](const Query& fq, QueryResult& fres, std::string& ferr) -> bool {
+                    ferr.clear();
+                    fres = QueryResult{};
+                    fres.normalized_query = fq;
+                    fres.tokens = tokenize(fq.term);
+                    fres.total_matches = mixed.size();
+                    const std::size_t off = fq.offset > 0 ? static_cast<std::size_t>(fq.offset) : 0;
+                    const std::size_t lim = fq.limit > 0 ? static_cast<std::size_t>(fq.limit) : mixed.size();
+                    for (std::size_t k = off; k < mixed.size() && fres.records.size() < lim; ++k) {
+                        fres.records.push_back(mixed[k]);
+                    }
+                    return true;
+                };
+
+                Query qp1;
+                qp1.term = "login HiddenTok88";
+                qp1.mode = MatchMode::OR;
+                qp1.limit = 2;
+                qp1.offset = 0;
+                QueryResult rp1;
+                std::string err;
+                TEST_CHECK(execute_public_search(qp1, fake_mixed, rp1, err));
+                TEST_CHECK(rp1.total_matches == 4 && rp1.records.size() == 2);
+                TEST_CHECK(rp1.records[0].id == 1 && rp1.records[1].id == 3);
+
+                Query qp2 = qp1;
+                qp2.offset = 2;
+                QueryResult rp2;
+                TEST_CHECK(execute_public_search(qp2, fake_mixed, rp2, err));
+                TEST_CHECK(rp2.total_matches == 4 && rp2.records.size() == 2);
+                TEST_CHECK(rp2.records[0].id == 5 && rp2.records[1].id == 6);
+                TEST_CHECK(rp2.records[0].event_id == "E7");
+
+                // Legitimate 1250-row multi-chunk OR query across chunk boundary (1000) preserves exact total & pages
+                std::vector<LogRecord> large_public;
+                large_public.reserve(1250);
+                for (int i = 1; i <= 1250; ++i) {
+                    LogRecord r(static_cast<std::uint64_t>(i), 1700001000 + i, "INFO", "Hadoop/FS",
+                                (i % 2 == 0) ? "disk check ok" : "error recovered cleanly");
+                    r.record_id = "Hadoop:" + std::to_string(i);
+                    r.source_dataset = "Hadoop";
+                    r.component = "FS";
+                    r.event_id = "E9";
+                    large_public.push_back(std::move(r));
+                }
+                auto fake_large = [&](const Query& fq, QueryResult& fres, std::string& ferr) -> bool {
+                    ferr.clear();
+                    fres = QueryResult{};
+                    fres.normalized_query = fq;
+                    fres.tokens = tokenize(fq.term);
+                    fres.total_matches = large_public.size();
+                    const std::size_t off = fq.offset > 0 ? static_cast<std::size_t>(fq.offset) : 0;
+                    const std::size_t lim = fq.limit > 0 ? static_cast<std::size_t>(fq.limit) : large_public.size();
+                    for (std::size_t k = off; k < large_public.size() && fres.records.size() < lim; ++k) {
+                        fres.records.push_back(large_public[k]);
+                    }
+                    return true;
+                };
+                Query ql;
+                ql.term = "disk error";
+                ql.mode = MatchMode::OR;
+                ql.limit = 10;
+                ql.offset = 1240;
+                QueryResult rl;
+                TEST_CHECK(execute_public_search(ql, fake_large, rl, err));
+                TEST_CHECK(rl.total_matches == 1250 && rl.records.size() == 10);
+                TEST_CHECK(rl.records[0].id == 1241 && rl.records[9].id == 1250);
+
+                // Severity-only query match is retained (matching E2/E3 indexing), while
+                // INFO record matching only via a redacted secret stays excluded
+                std::vector<LogRecord> sev_ds;
+                {
+                    LogRecord sev_only(1, 1700002001, "ERROR", "Storage/Node",
+                                       "IO latency threshold exceeded");
+                    sev_only.record_id = "Storage:1";
+                    sev_only.source_dataset = "Storage";
+                    sev_only.component = "Node";
+                    sev_only.event_id = "E10";
+                    sev_ds.push_back(std::move(sev_only));
+
+                    LogRecord sec_only(2, 1700002002, "INFO", "Storage/Node",
+                                       "Login failed user_password=error_secret_99");
+                    sec_only.record_id = "Storage:2";
+                    sec_only.source_dataset = "Storage";
+                    sec_only.component = "Node";
+                    sec_only.event_id = "E11";
+                    sev_ds.push_back(std::move(sec_only));
+                }
+                auto fake_sev = [&](const Query& fq, QueryResult& fres, std::string& ferr) -> bool {
+                    ferr.clear();
+                    fres = QueryResult{};
+                    fres.normalized_query = fq;
+                    fres.tokens = tokenize(fq.term);
+                    fres.total_matches = sev_ds.size();
+                    const std::size_t off = fq.offset > 0 ? static_cast<std::size_t>(fq.offset) : 0;
+                    const std::size_t lim = fq.limit > 0 ? static_cast<std::size_t>(fq.limit) : sev_ds.size();
+                    for (std::size_t k = off; k < sev_ds.size() && fres.records.size() < lim; ++k) {
+                        fres.records.push_back(sev_ds[k]);
+                    }
+                    return true;
+                };
+
+                Query qs_err;
+                qs_err.term = "disk error";
+                qs_err.mode = MatchMode::OR;
+                qs_err.limit = 10;
+                qs_err.offset = 0;
+                QueryResult rs_err;
+                TEST_CHECK(execute_public_search(qs_err, fake_sev, rs_err, err));
+                TEST_CHECK(rs_err.total_matches == 1 && rs_err.records.size() == 1);
+                TEST_CHECK(rs_err.records[0].id == 1 && rs_err.records[0].severity == "ERROR");
+                TEST_CHECK(rs_err.records[0].event_id == "E10");
+            }
+            std::cout << "  [PASS] 8. Public search secret-existence oracle suppression & multi-page OR filtering\n";
+        }
+        std::cout << ">>> All Phase 1 Security & API Tests PASSED!\n\n";
+    }
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--live-db") {

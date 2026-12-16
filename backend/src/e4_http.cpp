@@ -1,5 +1,8 @@
 #include "logsearch/e4_http.hpp"
+#include "logsearch/e1_ingestion.hpp"
+#include "logsearch/e2_index.hpp"
 #include "logsearch/e3_query.hpp"
+#include "logsearch/e5_recovery.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -8,11 +11,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -78,15 +84,365 @@ double finite_or_zero(double v) {
     return std::isfinite(v) ? v : 0.0;
 }
 
+std::string trim_copy_http(const std::string& s) {
+    std::size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r')) {
+        ++start;
+    }
+    std::size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
 std::string serialize_error_json(const std::string& message) {
     return "{\"error\":\"" + json_escape(message) + "\"}";
 }
 
-HttpResponse make_json_error(int status, const char* status_text, const std::string& message) {
-    return HttpResponse{status, status_text, "application/json", serialize_error_json(message)};
+HttpResponse make_json_error(int status,
+                             const char* status_text,
+                             const std::string& message,
+                             bool is_auth_or_admin = false,
+                             const std::string& cors_origin = "",
+                             bool cors_credentials = false,
+                             int retry_after_seconds = 0,
+                             const std::string& allow_methods = "") {
+    HttpResponse resp;
+    resp.status = status;
+    resp.status_text = status_text;
+    resp.content_type = "application/json";
+    resp.body = serialize_error_json(message);
+    resp.retry_after_seconds = retry_after_seconds;
+    resp.allow_methods = allow_methods;
+    resp.cors_origin = cors_origin;
+    resp.cors_credentials = cors_credentials;
+    resp.expose_retry_after = (retry_after_seconds > 0 || status == 503 || status == 429);
+    resp.is_auth_or_admin = is_auth_or_admin;
+    return resp;
 }
 
-std::string serialize_health_json(const HealthStatus& hs, bool ok) {
+std::string origin_from_referer(const std::string& referer) {
+    const auto sep = referer.find("://");
+    if (sep == std::string::npos) return "";
+    const auto slash = referer.find('/', sep + 3);
+    const auto q = referer.find('?', sep + 3);
+    const auto end = std::min(slash, q);
+    return (end == std::string::npos) ? referer : referer.substr(0, end);
+}
+
+struct ParsedHttpInput {
+    std::string method;
+    std::string target;
+    std::string version;
+    std::string origin;
+    std::string referer;
+    std::string content_type;
+    std::string csrf_token;
+    std::string presented_token;
+    bool used_cookie_auth = false;
+    std::string body;
+    bool has_content_length = false;
+    std::size_t content_length = 0;
+    bool bad_content_length = false;
+    bool unsupported_transfer_encoding = false;
+};
+
+ParsedHttpInput parse_raw_http_input(const std::string& raw_request) {
+    ParsedHttpInput out;
+    std::size_t hdr_end = std::string::npos;
+    std::size_t sep_len = 0;
+    const auto crlf_sep = raw_request.find("\r\n\r\n");
+    const auto lf_sep = raw_request.find("\n\n");
+    if (crlf_sep != std::string::npos && (lf_sep == std::string::npos || crlf_sep < lf_sep)) {
+        hdr_end = crlf_sep;
+        sep_len = 4;
+    } else if (lf_sep != std::string::npos) {
+        hdr_end = lf_sep;
+        sep_len = 2;
+    }
+
+    const std::string header_block = (hdr_end == std::string::npos)
+        ? raw_request
+        : raw_request.substr(0, hdr_end);
+    if (hdr_end != std::string::npos) {
+        out.body = raw_request.substr(hdr_end + sep_len);
+    }
+
+    std::istringstream stream(header_block);
+    std::string req_line;
+    if (std::getline(stream, req_line)) {
+        if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+        std::istringstream rl(req_line);
+        std::string extra;
+        if (!(rl >> out.method >> out.target >> out.version) || (rl >> extra)) {
+            out.method.clear();
+            out.target.clear();
+            out.version.clear();
+        }
+    }
+
+    std::string line;
+    std::string bearer_token;
+    std::string cookie_token;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) break;
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string name = lower(trim_copy_http(line.substr(0, colon)));
+        const std::string val = trim_copy_http(line.substr(colon + 1));
+
+        if (name == "origin") {
+            out.origin = val;
+        } else if (name == "referer") {
+            out.referer = val;
+        } else if (name == "x-csrf-token") {
+            out.csrf_token = val;
+        } else if (name == "content-type") {
+            const auto semi = val.find(';');
+            out.content_type = lower(trim_copy_http(semi == std::string::npos ? val : val.substr(0, semi)));
+        } else if (name == "content-length") {
+            std::size_t parsed = 0;
+            bool ok = !val.empty();
+            for (unsigned char c : val) {
+                if (!std::isdigit(c)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                try {
+                    const unsigned long long v = std::stoull(val);
+                    parsed = static_cast<std::size_t>(std::min<unsigned long long>(v, 1048576ULL));
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                out.bad_content_length = true;
+            } else if (out.has_content_length && out.content_length != parsed) {
+                out.bad_content_length = true;
+            } else {
+                out.has_content_length = true;
+                out.content_length = parsed;
+            }
+        } else if (name == "transfer-encoding") {
+            if (lower(val) != "identity") {
+                out.unsupported_transfer_encoding = true;
+            }
+        } else if (name == "authorization") {
+            if (val.size() > 7 && lower(val.substr(0, 7)) == "bearer ") {
+                bearer_token = trim_copy_http(val.substr(7));
+            }
+        } else if (name == "cookie") {
+            std::size_t pos = 0;
+            while (pos <= val.size()) {
+                const auto semi = val.find(';', pos);
+                const std::string pair = trim_copy_http(
+                    semi == std::string::npos ? val.substr(pos) : val.substr(pos, semi - pos));
+                const auto eq = pair.find('=');
+                if (eq != std::string::npos) {
+                    const std::string ck_name = trim_copy_http(pair.substr(0, eq));
+                    const std::string ck_val = trim_copy_http(pair.substr(eq + 1));
+                    if (ck_name == "logsearch_admin_session") {
+                        cookie_token = ck_val;
+                    }
+                }
+                if (semi == std::string::npos) break;
+                pos = semi + 1;
+            }
+        }
+    }
+
+    if (!bearer_token.empty()) {
+        out.presented_token = bearer_token;
+        out.used_cookie_auth = false;
+    } else if (!cookie_token.empty()) {
+        out.presented_token = cookie_token;
+        out.used_cookie_auth = true;
+    }
+    return out;
+}
+
+bool parse_json_string_token(const std::string& s, std::size_t& pos, std::string& out) {
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[pos]);
+        if (c == '"') {
+            ++pos;
+            return true;
+        }
+        if (c < 0x20) return false;
+        if (c == '\\') {
+            ++pos;
+            if (pos >= s.size()) return false;
+            const char esc = s[pos++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 > s.size()) return false;
+                    unsigned int cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const int hv = hex_value(s[pos + k]);
+                        if (hv < 0) return false;
+                        cp = (cp << 4) | static_cast<unsigned int>(hv);
+                    }
+                    pos += 4;
+                    if (cp == 0) return false; // Reject embedded NUL
+                    if (cp <= 0x7F) {
+                        out.push_back(static_cast<char>(cp));
+                    } else if (cp <= 0x7FF) {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    break;
+                }
+                default:
+                    return false;
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+            ++pos;
+        }
+    }
+    return false;
+}
+
+bool parse_json_flat_object(const std::string& body,
+                            std::unordered_map<std::string, std::string>& out_strings,
+                            std::unordered_map<std::string, std::int64_t>& out_ints,
+                            std::string& error) {
+    out_strings.clear();
+    out_ints.clear();
+    error.clear();
+
+    auto skip_ws = [&](std::size_t& p) {
+        while (p < body.size() &&
+               (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) {
+            ++p;
+        }
+    };
+
+    std::size_t pos = 0;
+    skip_ws(pos);
+    if (pos >= body.size() || body[pos] != '{') {
+        error = "request body must be a JSON object";
+        return false;
+    }
+    ++pos;
+    skip_ws(pos);
+    if (pos < body.size() && body[pos] == '}') {
+        ++pos;
+        skip_ws(pos);
+        if (pos != body.size()) {
+            error = "unexpected trailing characters after JSON object";
+            return false;
+        }
+        return true;
+    }
+
+    std::unordered_set<std::string> seen_keys;
+    for (;;) {
+        skip_ws(pos);
+        std::string key;
+        if (!parse_json_string_token(body, pos, key) || key.empty()) {
+            error = "invalid JSON property key";
+            return false;
+        }
+        if (!seen_keys.insert(key).second) {
+            error = "duplicate JSON property: '" + key + "'";
+            return false;
+        }
+        skip_ws(pos);
+        if (pos >= body.size() || body[pos] != ':') {
+            error = "expected ':' in JSON object";
+            return false;
+        }
+        ++pos;
+        skip_ws(pos);
+        if (pos >= body.size()) {
+            error = "unexpected end of JSON body";
+            return false;
+        }
+
+        if (body[pos] == '"') {
+            std::string val;
+            if (!parse_json_string_token(body, pos, val)) {
+                error = "invalid JSON string value for '" + key + "'";
+                return false;
+            }
+            out_strings[key] = std::move(val);
+        } else if (body[pos] == '-' || std::isdigit(static_cast<unsigned char>(body[pos]))) {
+            const std::size_t num_start = pos;
+            if (body[pos] == '-') ++pos;
+            if (pos >= body.size() || !std::isdigit(static_cast<unsigned char>(body[pos]))) {
+                error = "invalid JSON integer value for '" + key + "'";
+                return false;
+            }
+            while (pos < body.size() && std::isdigit(static_cast<unsigned char>(body[pos]))) {
+                ++pos;
+            }
+            if (pos < body.size() && (body[pos] == '.' || body[pos] == 'e' || body[pos] == 'E')) {
+                error = "floating-point numbers are not supported for '" + key + "'";
+                return false;
+            }
+            try {
+                const std::string num_str = body.substr(num_start, pos - num_start);
+                std::size_t idx = 0;
+                long long v = std::stoll(num_str, &idx);
+                if (idx != num_str.size()) {
+                    error = "invalid JSON integer for '" + key + "'";
+                    return false;
+                }
+                out_ints[key] = static_cast<std::int64_t>(v);
+            } catch (...) {
+                error = "integer out of range for '" + key + "'";
+                return false;
+            }
+        } else {
+            error = "unsupported JSON value type for '" + key + "'";
+            return false;
+        }
+
+        skip_ws(pos);
+        if (pos >= body.size()) {
+            error = "unterminated JSON object";
+            return false;
+        }
+        if (body[pos] == '}') {
+            ++pos;
+            break;
+        }
+        if (body[pos] != ',') {
+            error = "expected ',' or '}' in JSON object";
+            return false;
+        }
+        ++pos;
+    }
+
+    skip_ws(pos);
+    if (pos != body.size()) {
+        error = "unexpected trailing data after JSON object";
+        return false;
+    }
+    return true;
+}
+
+std::string serialize_health_json(const HealthStatus& hs, bool ok, const std::string& admin_user = "") {
     std::ostringstream out;
     out << std::fixed << std::setprecision(3);
     out << "{"
@@ -97,11 +453,20 @@ std::string serialize_health_json(const HealthStatus& hs, bool ok) {
         << "\"db_connected\":" << (hs.db_connected ? "true" : "false") << ","
         << "\"index_populated\":" << (hs.index_populated ? "true" : "false") << ","
         << "\"check_ms\":" << finite_or_zero(hs.check_ms);
+    if (!admin_user.empty()) {
+        out << ",\"authenticated_user\":\"" << json_escape(admin_user) << "\"";
+    }
     if (!hs.error.empty()) {
         out << ",\"error\":\"" << json_escape(hs.error) << "\"";
     }
     out << "}";
     return out.str();
+}
+
+std::string serialize_public_health_json(bool ok) {
+    return ok
+        ? "{\"status\":\"available\",\"search_ready\":true}"
+        : "{\"status\":\"unavailable\",\"search_ready\":false}";
 }
 
 std::string serialize_sources_json(const std::vector<std::string>& sources) {
@@ -117,18 +482,36 @@ std::string serialize_sources_json(const std::vector<std::string>& sources) {
 
 std::string format_http_response(const HttpResponse& resp) {
     std::ostringstream out;
-    out << "HTTP/1.1 " << resp.status << ' ' << resp.status_text << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Accept\r\n"
-        << "Access-Control-Max-Age: 86400\r\n"
+    out << "HTTP/1.1 " << resp.status << ' ' << resp.status_text << "\r\n";
+    if (resp.cors_credentials && !resp.cors_origin.empty()) {
+        out << "Access-Control-Allow-Origin: " << resp.cors_origin << "\r\n"
+            << "Access-Control-Allow-Credentials: true\r\n"
+            << "Vary: Origin\r\n";
+    } else {
+        out << "Access-Control-Allow-Origin: *\r\n";
+    }
+    if (resp.is_auth_or_admin) {
+        out << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            << "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, X-CSRF-Token\r\n";
+    } else {
+        out << "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+            << "Access-Control-Allow-Headers: Content-Type, Accept\r\n";
+    }
+    if (resp.expose_retry_after || resp.retry_after_seconds > 0 || resp.status == 503 || resp.status == 429) {
+        out << "Access-Control-Expose-Headers: Retry-After\r\n";
+    }
+    out << "Access-Control-Max-Age: 86400\r\n"
         << "Cache-Control: no-store\r\n"
         << "Connection: close\r\n";
     if (resp.status == 405) {
-        out << "Allow: GET, OPTIONS\r\n";
+        const std::string allow = resp.allow_methods.empty() ? "GET, OPTIONS" : resp.allow_methods;
+        out << "Allow: " << allow << "\r\n";
     }
-    if (resp.status == 503) {
-        out << "Retry-After: 1\r\n";
+    if (resp.retry_after_seconds > 0) {
+        out << "Retry-After: " << resp.retry_after_seconds << "\r\n";
+    }
+    if (!resp.set_cookie.empty()) {
+        out << "Set-Cookie: " << resp.set_cookie << "\r\n";
     }
     if (resp.status == 204) {
         out << "\r\n";
@@ -141,6 +524,45 @@ std::string format_http_response(const HttpResponse& resp) {
         << "Content-Length: " << resp.body.size() << "\r\n"
         << "\r\n"
         << resp.body;
+    return out.str();
+}
+
+std::string serialize_public_search_json(const QueryResult& res) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(3);
+    out << "{"
+        << "\"query\":{"
+        << "\"term\":\"" << json_escape(res.normalized_query.term) << "\","
+        << "\"mode\":\"" << (res.normalized_query.mode == MatchMode::OR ? "or" : "and") << "\","
+        << "\"severity\":\"" << json_escape(res.normalized_query.severity) << "\","
+        << "\"source\":\"" << json_escape(res.normalized_query.source) << "\","
+        << "\"component\":\"" << json_escape(res.normalized_query.component) << "\","
+        << "\"from_ts\":" << res.normalized_query.from_ts << ","
+        << "\"to_ts\":" << res.normalized_query.to_ts << ","
+        << "\"limit\":" << res.normalized_query.limit << ","
+        << "\"offset\":" << res.normalized_query.offset
+        << "},"
+        << "\"count\":" << res.records.size() << ","
+        << "\"total_matches\":" << res.total_matches << ","
+        << "\"latency_ms\":" << finite_or_zero(res.latency_ms) << ","
+        << "\"results\":[";
+
+    for (std::size_t i = 0; i < res.records.size(); ++i) {
+        if (i > 0) out << ',';
+        const auto& r = res.records[i];
+        out << "{"
+            << "\"record_id\":\"" << json_escape(r.record_id) << "\","
+            << "\"timestamp\":" << r.timestamp << ","
+            << "\"timestamp_is_complete\":" << (r.timestamp_is_complete ? "true" : "false") << ","
+            << "\"severity\":\"" << json_escape(r.severity) << "\","
+            << "\"source\":\"" << json_escape(redact_sensitive_text(r.source)) << "\","
+            << "\"source_dataset\":\"" << json_escape(redact_sensitive_text(r.source_dataset)) << "\","
+            << "\"component\":\"" << json_escape(redact_sensitive_text(r.component)) << "\","
+            << "\"message\":\"" << json_escape(redact_sensitive_text(r.message)) << "\","
+            << "\"event_id\":\"" << json_escape(r.event_id) << "\""
+            << "}";
+    }
+    out << "]}";
     return out.str();
 }
 
@@ -306,6 +728,44 @@ void send_all_and_close(std::intptr_t raw_sock, const std::string& wire) {
 #endif
         sent += static_cast<std::size_t>(n);
     }
+
+    // Half-close write side and briefly drain unread request bytes / client FIN
+    // so Windows does not emit TCP RST when unread bytes remain in recv buffer.
+#ifdef _WIN32
+    ::shutdown(sock, SD_SEND);
+#else
+    ::shutdown(sock, SHUT_WR);
+#endif
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+    std::size_t drained = 0;
+    constexpr std::size_t kMaxDrainBytes = 32768;
+    char drain_buf[1024];
+    while (drained < kMaxDrainBytes) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= drain_deadline) break;
+        const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(drain_deadline - now).count();
+        const long poll_us = static_cast<long>(std::min<long long>(rem_us, 5000));
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = poll_us;
+#ifdef _WIN32
+        const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) break;
+        const int r = ::recv(sock, drain_buf, sizeof(drain_buf), 0);
+        if (r <= 0) break;
+#else
+        const int ready = ::select(sock + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) break;
+        const ssize_t r = ::recv(sock, drain_buf, sizeof(drain_buf), 0);
+        if (r <= 0) break;
+#endif
+        drained += static_cast<std::size_t>(r);
+    }
+
     close_native_socket(raw_sock);
 }
 
@@ -357,76 +817,16 @@ bool url_decode(const std::string& in, std::string& out) {
     return true;
 }
 
-HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPool* pool) {
-    const auto line_end = raw_request.find('\n');
-    std::string request_line = (line_end == std::string::npos)
-        ? raw_request
-        : raw_request.substr(0, line_end);
-    if (!request_line.empty() && request_line.back() == '\r') {
-        request_line.pop_back();
-    }
+namespace {
 
-    std::istringstream in(request_line);
-    std::string method, target, version, extra;
-    if (!(in >> method >> target >> version) || (in >> extra)) {
-        return make_json_error(400, "Bad Request", "malformed HTTP request line");
-    }
+bool parse_search_query_params(const std::string& query_str,
+                               bool is_admin,
+                               Query& out_q,
+                               std::string& out_error) {
+    out_q = Query{};
+    out_error.clear();
+    bool has_explicit_limit = false;
 
-    if (!is_valid_http_version_syntax(version)) {
-        return make_json_error(400, "Bad Request", "malformed HTTP version");
-    }
-
-    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
-        return make_json_error(505, "HTTP Version Not Supported",
-                               "HTTP version not supported; use HTTP/1.0 or HTTP/1.1");
-    }
-
-    if (method == "OPTIONS") {
-        if (target != "*" && !is_valid_origin_target(target)) {
-            return make_json_error(400, "Bad Request",
-                                   "invalid request target; expected origin-form path starting with '/'");
-        }
-        return HttpResponse{204, "No Content", "", ""};
-    }
-
-    if (method != "GET") {
-        return make_json_error(405, "Method Not Allowed", "method not allowed; use GET");
-    }
-
-    if (!is_valid_origin_target(target)) {
-        return make_json_error(400, "Bad Request",
-                               "invalid request target; expected origin-form path starting with '/' without fragments");
-    }
-
-    const auto qpos = target.find('?');
-    const std::string path = (qpos == std::string::npos) ? target : target.substr(0, qpos);
-    const std::string query_str = (qpos == std::string::npos) ? std::string() : target.substr(qpos + 1);
-
-    if (path == "/health") {
-        HealthStatus hs;
-        const bool ok = check_health(hs, pool);
-        const std::string body = serialize_health_json(hs, ok);
-        if (!ok) {
-            return HttpResponse{503, "Service Unavailable", "application/json", body};
-        }
-        return HttpResponse{200, "OK", "application/json", body};
-    }
-
-    if (path == "/sources") {
-        std::vector<std::string> sources;
-        std::string error;
-        if (!list_sources(sources, error, pool)) {
-            return make_json_error(503, "Service Unavailable", error);
-        }
-        return HttpResponse{200, "OK", "application/json", serialize_sources_json(sources)};
-    }
-
-    if (path != "/search") {
-        return make_json_error(404, "Not Found",
-                               "endpoint not found; use GET /search?q=term, GET /sources, or GET /health");
-    }
-
-    Query q;
     if (!query_str.empty()) {
         std::unordered_set<std::string> seen_params;
         std::size_t pos = 0;
@@ -442,52 +842,60 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
 
                 std::string k, v;
                 if (!url_decode(raw_k, k) || !url_decode(raw_v, v)) {
-                    return make_json_error(400, "Bad Request",
-                                           "invalid percent-encoding in query parameter");
+                    out_error = "invalid percent-encoding in query parameter";
+                    return false;
                 }
                 if (k.empty()) {
-                    return make_json_error(400, "Bad Request", "empty query parameter name");
+                    out_error = "empty query parameter name";
+                    return false;
                 }
                 if (!seen_params.insert(k).second) {
-                    return make_json_error(400, "Bad Request",
-                                           "duplicate query parameter: '" + k + "'");
+                    out_error = "duplicate query parameter: '" + k + "'";
+                    return false;
                 }
 
                 if (k == "q") {
-                    q.term = v;
+                    out_q.term = v;
                 } else if (k == "severity") {
-                    q.severity = v;
+                    out_q.severity = v;
                 } else if (k == "source") {
-                    q.source = v;
+                    out_q.source = v;
                 } else if (k == "component") {
-                    q.component = v;
+                    out_q.component = v;
                 } else if (k == "mode") {
                     const std::string m = lower(v);
-                    if (m.empty() || m == "and") q.mode = MatchMode::AND;
-                    else if (m == "or") q.mode = MatchMode::OR;
+                    if (m.empty() || m == "and") out_q.mode = MatchMode::AND;
+                    else if (m == "or") out_q.mode = MatchMode::OR;
                     else {
-                        return make_json_error(400, "Bad Request",
-                                               "invalid mode; expected 'and' or 'or'");
+                        out_error = "invalid mode; expected 'and' or 'or'";
+                        return false;
                     }
                 } else if (k == "from") {
-                    if (!v.empty() && !parse_int64_strict(v, q.from_ts)) {
-                        return make_json_error(400, "Bad Request", "invalid 'from' timestamp");
+                    if (!v.empty() && !parse_int64_strict(v, out_q.from_ts)) {
+                        out_error = "invalid 'from' timestamp";
+                        return false;
                     }
                 } else if (k == "to") {
-                    if (!v.empty() && !parse_int64_strict(v, q.to_ts)) {
-                        return make_json_error(400, "Bad Request", "invalid 'to' timestamp");
+                    if (!v.empty() && !parse_int64_strict(v, out_q.to_ts)) {
+                        out_error = "invalid 'to' timestamp";
+                        return false;
                     }
                 } else if (k == "limit") {
-                    if (!v.empty() && !parse_int64_strict(v, q.limit)) {
-                        return make_json_error(400, "Bad Request", "invalid 'limit' parameter");
+                    if (!v.empty()) {
+                        if (!parse_int64_strict(v, out_q.limit)) {
+                            out_error = "invalid 'limit' parameter";
+                            return false;
+                        }
+                        has_explicit_limit = true;
                     }
                 } else if (k == "offset") {
-                    if (!v.empty() && !parse_int64_strict(v, q.offset)) {
-                        return make_json_error(400, "Bad Request", "invalid 'offset' parameter");
+                    if (!v.empty() && !parse_int64_strict(v, out_q.offset)) {
+                        out_error = "invalid 'offset' parameter";
+                        return false;
                     }
                 } else {
-                    return make_json_error(400, "Bad Request",
-                                           "unknown query parameter: '" + k + "'");
+                    out_error = "unknown query parameter: '" + k + "'";
+                    return false;
                 }
             }
             if (amp == std::string::npos) break;
@@ -495,22 +903,883 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
         }
     }
 
-    QueryResult res;
-    std::string error;
-    if (!search_logs(q, res, error, pool)) {
-        const bool is_query_validation_error =
-            error.rfind("invalid timestamp range", 0) == 0 ||
-            error.rfind("invalid pagination", 0) == 0 ||
-            error.rfind("invalid severity filter", 0) == 0 ||
-            error.rfind("invalid source filter", 0) == 0 ||
-            error.rfind("conflicting ", 0) == 0;
-        if (is_query_validation_error) {
-            return make_json_error(400, "Bad Request", error);
+    if (!is_admin) {
+        if (out_q.term.size() > 512) {
+            out_error = "query term exceeds maximum length of 512 bytes";
+            return false;
         }
-        return make_json_error(500, "Internal Server Error", error);
+        if (!has_explicit_limit) {
+            out_q.limit = 20;
+        } else if (out_q.limit < 1 || out_q.limit > 100) {
+            out_error = "limit must be between 1 and 100 for public search";
+            return false;
+        }
+        if (out_q.offset > 1000000) {
+            out_error = "offset exceeds maximum allowed bound";
+            return false;
+        }
+    } else {
+        if (out_q.limit > 1000) {
+            out_error = "limit must not exceed 1000 for administrator search";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_query_validation_error_msg(const std::string& error) {
+    return error.rfind("invalid timestamp range", 0) == 0 ||
+           error.rfind("invalid pagination", 0) == 0 ||
+           error.rfind("invalid severity filter", 0) == 0 ||
+           error.rfind("invalid source filter", 0) == 0 ||
+           error.rfind("conflicting ", 0) == 0;
+}
+
+std::string build_session_cookie(const std::string& token, int max_age_seconds, bool secure_cookie) {
+    std::ostringstream ck;
+    ck << "logsearch_admin_session=" << token
+       << "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" << max_age_seconds;
+    if (secure_cookie) {
+        ck << "; Secure";
+    }
+    return ck.str();
+}
+
+std::string serialize_admin_engine_status_json(const HealthStatus& hs,
+                                               bool e3_ok,
+                                               const std::string& data_dir,
+                                               const IndexCheckpoint& cp,
+                                               bool log_exists,
+                                               bool index_exists) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(3);
+    out << "{"
+        << "\"e3\":{"
+        << "\"e3_ready\":" << (e3_ok ? "true" : "false") << ","
+        << "\"db_connected\":" << (hs.db_connected ? "true" : "false") << ","
+        << "\"index_populated\":" << (hs.index_populated ? "true" : "false") << ","
+        << "\"check_ms\":" << finite_or_zero(hs.check_ms) << ","
+        << "\"error\":\"" << json_escape(hs.error) << "\""
+        << "},"
+        << "\"local_pipeline\":{"
+        << "\"data_dir\":\"" << json_escape(data_dir) << "\","
+        << "\"log_exists\":" << (log_exists ? "true" : "false") << ","
+        << "\"index_exists\":" << (index_exists ? "true" : "false") << ","
+        << "\"checkpoint_valid\":" << (cp.valid ? "true" : "false") << ","
+        << "\"log_offset\":" << cp.log_offset << ","
+        << "\"indexed_records\":" << cp.indexed_records << ","
+        << "\"last_record_id\":" << cp.last_record_id << ","
+        << "\"index_size\":" << cp.index_size << ","
+        << "\"index_checksum\":" << cp.index_checksum << ","
+        << "\"log_fingerprint\":" << cp.log_fingerprint
+        << "},"
+        << "\"capabilities\":{"
+        << "\"e1_produce_local_tsv\":true,"
+        << "\"e2_index_local_tsv\":true,"
+        << "\"e5_recover_local_tsv\":true,"
+        << "\"e3_postgres_search\":true,"
+        << "\"http_postgres_ingestion\":false,"
+        << "\"worker_pool_live_pause_resume\":false,"
+        << "\"persistent_audit_log\":false"
+        << "}"
+        << "}";
+    return out.str();
+}
+
+std::string peer_ip_from_socket(NativeSocket sock) {
+    sockaddr_in peer{};
+#ifdef _WIN32
+    int len = sizeof(peer);
+#else
+    socklen_t len = sizeof(peer);
+#endif
+    if (::getpeername(sock, reinterpret_cast<sockaddr*>(&peer), &len) == 0 &&
+        peer.sin_family == AF_INET) {
+        char buf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &peer.sin_addr, buf, sizeof(buf)) != nullptr) {
+            return std::string(buf);
+        }
+    }
+    return "127.0.0.1";
+}
+
+} // namespace
+
+HttpResponse handle_http_request(const std::string& raw_request,
+                                 PgConnectionPool* pool,
+                                 SecurityManager* security,
+                                 const std::string& client_ip) {
+    SecurityManager& sec = security ? *security : default_security_manager();
+    const ParsedHttpInput req = parse_raw_http_input(raw_request);
+
+    if (req.method.empty() || req.target.empty() || req.version.empty()) {
+        return make_json_error(400, "Bad Request", "malformed HTTP request line");
     }
 
-    return HttpResponse{200, "OK", "application/json", serialize_search_json(res)};
+    if (!is_valid_http_version_syntax(req.version)) {
+        return make_json_error(400, "Bad Request", "malformed HTTP version");
+    }
+
+    if (req.version != "HTTP/1.1" && req.version != "HTTP/1.0") {
+        return make_json_error(505, "HTTP Version Not Supported",
+                               "HTTP version not supported; use HTTP/1.0 or HTTP/1.1");
+    }
+
+    if (req.bad_content_length) {
+        return make_json_error(400, "Bad Request", "invalid Content-Length header");
+    }
+    if (req.unsupported_transfer_encoding) {
+        return make_json_error(501, "Not Implemented", "Transfer-Encoding is not supported");
+    }
+    if (req.has_content_length && req.content_length > 16384) {
+        return make_json_error(413, "Payload Too Large", "request body exceeds maximum allowed size");
+    }
+    if (req.has_content_length && req.body.size() < req.content_length) {
+        return make_json_error(400, "Bad Request", "incomplete HTTP request body");
+    }
+    const std::string exact_body = req.has_content_length
+        ? req.body.substr(0, req.content_length)
+        : req.body;
+
+    auto is_auth_or_admin_path = [](const std::string& p) -> bool {
+        return p.rfind("/api/auth/", 0) == 0 ||
+               p.rfind("/api/admin/", 0) == 0 ||
+               p == "/health" ||
+               p == "/sources";
+    };
+
+    const bool origin_trusted = !req.origin.empty() && sec.is_trusted_origin(req.origin);
+
+    if (req.method == "OPTIONS") {
+        if (req.target != "*" && !is_valid_origin_target(req.target)) {
+            return make_json_error(400, "Bad Request",
+                                   "invalid request target; expected origin-form path starting with '/'");
+        }
+        const auto qpos_opt = req.target.find('?');
+        const std::string opt_path = (qpos_opt == std::string::npos)
+            ? req.target
+            : req.target.substr(0, qpos_opt);
+        const bool auth_admin = is_auth_or_admin_path(opt_path);
+        HttpResponse preflight;
+        preflight.status = 204;
+        preflight.status_text = "No Content";
+        preflight.content_type = "";
+        preflight.is_auth_or_admin = auth_admin;
+        if (auth_admin && origin_trusted) {
+            preflight.cors_origin = req.origin;
+            preflight.cors_credentials = true;
+        }
+        return preflight;
+    }
+
+    if (!is_valid_origin_target(req.target)) {
+        return make_json_error(400, "Bad Request",
+                               "invalid request target; expected origin-form path starting with '/' without fragments");
+    }
+
+    const auto qpos = req.target.find('?');
+    const std::string path = (qpos == std::string::npos) ? req.target : req.target.substr(0, qpos);
+    const std::string query_str = (qpos == std::string::npos) ? std::string() : req.target.substr(qpos + 1);
+    const bool auth_admin_route = is_auth_or_admin_path(path);
+    const std::string cors_origin = (auth_admin_route && origin_trusted) ? req.origin : std::string();
+    const bool cors_creds = (auth_admin_route && origin_trusted);
+
+    auto validate_post_origin_and_csrf = [&](const SessionInfo* cookie_sess, HttpResponse& out_err) -> bool {
+        if (!req.origin.empty() && !origin_trusted) {
+            out_err = make_json_error(403, "Forbidden", "untrusted request origin",
+                                      true, cors_origin, cors_creds);
+            return false;
+        }
+        if (req.used_cookie_auth && req.origin.empty() && !req.referer.empty()) {
+            const std::string ref_origin = origin_from_referer(req.referer);
+            if (!sec.is_trusted_origin(ref_origin)) {
+                out_err = make_json_error(403, "Forbidden", "untrusted request referer",
+                                          true, cors_origin, cors_creds);
+                return false;
+            }
+        }
+        if (cookie_sess && cookie_sess->valid && req.used_cookie_auth) {
+            if (req.csrf_token.empty() || !constant_time_equals(req.csrf_token, cookie_sess->csrf_token)) {
+                out_err = make_json_error(403, "Forbidden", "missing or invalid CSRF token",
+                                          true, cors_origin, cors_creds);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto make_route_resp = [&](int status, const char* status_text, const std::string& body) {
+        HttpResponse r;
+        r.status = status;
+        r.status_text = status_text;
+        r.content_type = "application/json";
+        r.body = body;
+        r.is_auth_or_admin = auth_admin_route;
+        r.cors_origin = cors_origin;
+        r.cors_credentials = cors_creds;
+        r.expose_retry_after = (status == 503 || status == 429);
+        return r;
+    };
+
+    // -------------------------------------------------------------------------
+    // Authentication Endpoints (Single Admin Provisioned via Environment)
+    // -------------------------------------------------------------------------
+    if (path == "/api/auth/login") {
+        if (req.method != "POST") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use POST",
+                                   true, cors_origin, cors_creds, 0, "POST, OPTIONS");
+        }
+        HttpResponse post_err;
+        if (!validate_post_origin_and_csrf(nullptr, post_err)) return post_err;
+        int retry_after = 0;
+        if (!sec.check_login_rate_limit(client_ip, retry_after)) {
+            return make_json_error(429, "Too Many Requests",
+                                   "too many login attempts; try again later",
+                                   true, cors_origin, cors_creds, retry_after);
+        }
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        std::unordered_map<std::string, std::string> json_str;
+        std::unordered_map<std::string, std::int64_t> json_int;
+        std::string parse_err;
+        if (!parse_json_flat_object(exact_body, json_str, json_int, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
+        }
+        if (!json_int.empty() || json_str.size() != 2 ||
+            json_str.find("username") == json_str.end() ||
+            json_str.find("password") == json_str.end()) {
+            return make_json_error(400, "Bad Request",
+                                   "expected JSON body with 'username' and 'password'",
+                                   true, cors_origin, cors_creds);
+        }
+
+        const std::string& username = json_str["username"];
+        const std::string& password = json_str["password"];
+        if (username.empty() || password.empty()) {
+            return make_json_error(400, "Bad Request", "username and password must not be empty",
+                                   true, cors_origin, cors_creds);
+        }
+
+        std::string token;
+        std::string csrf_token;
+        int ttl_sec = 0;
+        std::string login_err;
+        const LoginResult lr = sec.login(username, password, token, csrf_token, ttl_sec, login_err);
+        if (lr == LoginResult::NotConfigured) {
+            return make_json_error(503, "Service Unavailable", login_err,
+                                   true, cors_origin, cors_creds);
+        }
+        if (lr == LoginResult::InvalidCredentials) {
+            return make_json_error(401, "Unauthorized", login_err,
+                                   true, cors_origin, cors_creds);
+        }
+
+        const AdminAuthConfig active_cfg = sec.current_admin_config();
+        std::ostringstream out;
+        out << "{\"authenticated\":true,\"username\":\"" << json_escape(username)
+            << "\",\"csrf_token\":\"" << json_escape(csrf_token)
+            << "\",\"expires_in\":" << ttl_sec;
+        if (active_cfg.allow_json_token) {
+            out << ",\"token\":\"" << json_escape(token) << "\"";
+        }
+        out << "}";
+        HttpResponse ok = make_route_resp(200, "OK", out.str());
+        ok.set_cookie = build_session_cookie(token, ttl_sec, active_cfg.secure_cookies);
+        return ok;
+    }
+
+    if (path == "/api/auth/logout") {
+        if (req.method != "POST") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use POST",
+                                   true, cors_origin, cors_creds, 0, "POST, OPTIONS");
+        }
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        const SessionInfo sess = sec.validate_session(req.presented_token);
+        HttpResponse post_err;
+        if (!validate_post_origin_and_csrf(&sess, post_err)) return post_err;
+        sec.logout(req.presented_token);
+        HttpResponse ok = make_route_resp(200, "OK", "{\"authenticated\":false,\"logged_out\":true}");
+        ok.set_cookie = build_session_cookie("", 0, sec.secure_cookies_enabled());
+        return ok;
+    }
+
+    if (path == "/api/auth/session") {
+        if (req.method != "GET") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use GET",
+                                   true, cors_origin, cors_creds, 0, "GET, OPTIONS");
+        }
+        const AdminAuthConfig cfg = sec.current_admin_config();
+        const SessionInfo sess = sec.validate_session(req.presented_token);
+        std::ostringstream out;
+        if (sess.valid) {
+            out << "{\"authenticated\":true,\"configured\":true,\"username\":\""
+                << json_escape(sess.username)
+                << "\",\"csrf_token\":\"" << json_escape(sess.csrf_token)
+                << "\",\"expires_in\":" << sess.expires_in_seconds << "}";
+        } else {
+            out << "{\"authenticated\":false,\"configured\":" << (cfg.configured ? "true" : "false") << "}";
+        }
+        return make_route_resp(200, "OK", out.str());
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Read-Only API (No Login Required; Redacted, Bounded, Rate-Limited)
+    // -------------------------------------------------------------------------
+    if (path == "/api/public/health") {
+        if (req.method != "GET") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use GET",
+                                   false, "", false, 0, "GET, OPTIONS");
+        }
+        int retry_after = 0;
+        if (!sec.check_public_rate_limit(client_ip, retry_after)) {
+            return make_json_error(429, "Too Many Requests",
+                                   "rate limit exceeded; try again later",
+                                   false, "", false, retry_after);
+        }
+        HealthStatus hs;
+        const bool ok = check_health(hs, pool);
+        return make_route_resp(ok ? 200 : 503,
+                               ok ? "OK" : "Service Unavailable",
+                               serialize_public_health_json(ok));
+    }
+
+    if (path == "/api/public/sources") {
+        if (req.method != "GET") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use GET",
+                                   false, "", false, 0, "GET, OPTIONS");
+        }
+        int retry_after = 0;
+        if (!sec.check_public_rate_limit(client_ip, retry_after)) {
+            return make_json_error(429, "Too Many Requests",
+                                   "rate limit exceeded; try again later",
+                                   false, "", false, retry_after);
+        }
+        std::vector<std::string> sources;
+        std::string error;
+        if (!list_sources(sources, error, pool)) {
+            return make_json_error(503, "Service Unavailable",
+                                   "search service is temporarily unavailable");
+        }
+        return make_route_resp(200, "OK", serialize_sources_json(sources));
+    }
+
+    if (path == "/api/public/search" || path == "/search") {
+        if (req.method != "GET") {
+            return make_json_error(405, "Method Not Allowed", "method not allowed; use GET",
+                                   false, "", false, 0, "GET, OPTIONS");
+        }
+        int retry_after = 0;
+        if (!sec.check_public_rate_limit(client_ip, retry_after)) {
+            return make_json_error(429, "Too Many Requests",
+                                   "rate limit exceeded; try again later",
+                                   false, "", false, retry_after);
+        }
+
+        Query q;
+        std::string parse_err;
+        if (!parse_search_query_params(query_str, false, q, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err);
+        }
+
+        QueryResult res;
+        std::string error;
+        const auto e3_fetch = [pool](const Query& fq, QueryResult& fres, std::string& ferr) {
+            return search_logs(fq, fres, ferr, pool);
+        };
+        if (!execute_public_search(q, e3_fetch, res, error)) {
+            if (is_query_validation_error_msg(error)) {
+                return make_json_error(400, "Bad Request", error);
+            }
+            return make_json_error(500, "Internal Server Error",
+                                   "search service is temporarily unavailable");
+        }
+        return make_route_resp(200, "OK", serialize_public_search_json(res));
+    }
+
+    // -------------------------------------------------------------------------
+    // Administrator-Only API (Server-Side Session Protection Required)
+    // -------------------------------------------------------------------------
+    auto require_admin = [&](const char* expected_method,
+                             const char* allow_hdr,
+                             SessionInfo& out_session,
+                             HttpResponse& out_err) -> bool {
+        if (req.method != expected_method) {
+            out_err = make_json_error(405, "Method Not Allowed",
+                                      std::string("method not allowed; use ") + expected_method,
+                                      true, cors_origin, cors_creds, 0, allow_hdr);
+            return false;
+        }
+        out_session = sec.validate_session(req.presented_token);
+        if (!out_session.valid) {
+            out_err = make_json_error(401, "Unauthorized", "administrator authentication required",
+                                      true, cors_origin, cors_creds);
+            return false;
+        }
+        int retry_after = 0;
+        if (!sec.check_admin_rate_limit(client_ip, retry_after)) {
+            out_err = make_json_error(429, "Too Many Requests", "administrator rate limit exceeded",
+                                      true, cors_origin, cors_creds, retry_after);
+            return false;
+        }
+        if (std::string(expected_method) == "POST") {
+            if (!validate_post_origin_and_csrf(&out_session, out_err)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (path == "/api/admin/health" || path == "/health") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
+
+        HealthStatus hs;
+        const bool ok = check_health(hs, pool);
+        const std::string body = serialize_health_json(hs, ok, sess.username);
+        return make_route_resp(ok ? 200 : 503, ok ? "OK" : "Service Unavailable", body);
+    }
+
+    if (path == "/api/admin/sources" || path == "/sources") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
+
+        std::vector<std::string> sources;
+        std::string error;
+        if (!list_sources(sources, error, pool)) {
+            return make_json_error(503, "Service Unavailable", error, true, cors_origin, cors_creds);
+        }
+        return make_route_resp(200, "OK", serialize_sources_json(sources));
+    }
+
+    if (path == "/api/admin/search") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
+
+        Query q;
+        std::string parse_err;
+        if (!parse_search_query_params(query_str, true, q, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
+        }
+
+        QueryResult res;
+        std::string error;
+        if (!search_logs(q, res, error, pool)) {
+            if (is_query_validation_error_msg(error)) {
+                return make_json_error(400, "Bad Request", error, true, cors_origin, cors_creds);
+            }
+            return make_json_error(500, "Internal Server Error", error, true, cors_origin, cors_creds);
+        }
+        return make_route_resp(200, "OK", serialize_search_json(res));
+    }
+
+    if (path == "/api/admin/engine/status") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
+
+        HealthStatus hs;
+        const bool e3_ok = check_health(hs, pool);
+
+        std::string data_dir;
+        bool log_exists = false;
+        bool index_exists = false;
+        IndexCheckpoint cp;
+        {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            data_dir = sec.local_data_dir();
+            const std::filesystem::path base_dir(data_dir);
+            const std::filesystem::path log_p = base_dir / "logs.tsv";
+            const std::filesystem::path idx_p = base_dir / "index.tsv";
+            std::error_code ec;
+            log_exists = std::filesystem::exists(log_p, ec);
+            index_exists = std::filesystem::exists(idx_p, ec);
+
+            std::string cp_err;
+            load_checkpoint(get_checkpoint_path(idx_p.string()), cp, cp_err);
+        }
+
+        return make_route_resp(
+            200,
+            "OK",
+            serialize_admin_engine_status_json(hs, e3_ok, data_dir, cp, log_exists, index_exists));
+    }
+
+    if (path == "/api/admin/e1/produce") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("POST", "POST, OPTIONS", sess, err_resp)) return err_resp;
+
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        std::unordered_map<std::string, std::string> json_str;
+        std::unordered_map<std::string, std::int64_t> json_int;
+        std::string parse_err;
+        if (!parse_json_flat_object(exact_body, json_str, json_int, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
+        }
+        if (!json_str.empty()) {
+            return make_json_error(400, "Bad Request", "unexpected string parameter in E1 produce request",
+                                   true, cors_origin, cors_creds);
+        }
+        std::int64_t count = 100;
+        std::int64_t producer_id = 1;
+        for (const auto& kv : json_int) {
+            if (kv.first == "count") count = kv.second;
+            else if (kv.first == "producer_id") producer_id = kv.second;
+            else {
+                return make_json_error(400, "Bad Request",
+                                       "unknown parameter '" + kv.first + "' for E1 produce",
+                                       true, cors_origin, cors_creds);
+            }
+        }
+        if (count < 1 || count > 10000 || producer_id < 1 || producer_id > 1000) {
+            return make_json_error(400, "Bad Request",
+                                   "count must be 1..10000 and producer_id must be 1..1000",
+                                   true, cors_origin, cors_creds);
+        }
+
+        bool notified = false;
+        {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            const std::filesystem::path data_dir(sec.local_data_dir());
+            std::error_code ec;
+            std::filesystem::create_directories(data_dir, ec);
+            if (ec) {
+                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                       true, cors_origin, cors_creds);
+            }
+            const std::string log_path = (data_dir / "logs.tsv").string();
+            std::string e1_err;
+            if (!generate_records(log_path, static_cast<int>(count), static_cast<int>(producer_id), e1_err)) {
+                return make_json_error(500, "Internal Server Error", e1_err, true, cors_origin, cors_creds);
+            }
+            std::string notify_err;
+            notified = notify_records_available(notify_err);
+        }
+        std::ostringstream out;
+        out << "{\"engine\":\"E1\",\"operation\":\"generate_records\",\"count\":" << count
+            << ",\"producer_id\":" << producer_id
+            << ",\"notified\":" << (notified ? "true" : "false") << "}";
+        return make_route_resp(200, "OK", out.str());
+    }
+
+    if (path == "/api/admin/e2/index") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("POST", "POST, OPTIONS", sess, err_resp)) return err_resp;
+
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        std::unordered_map<std::string, std::string> json_str;
+        std::unordered_map<std::string, std::int64_t> json_int;
+        std::string parse_err;
+        if (!parse_json_flat_object(exact_body, json_str, json_int, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
+        }
+        if (!json_int.empty()) {
+            return make_json_error(400, "Bad Request", "unexpected integer parameter in E2 index request",
+                                   true, cors_origin, cors_creds);
+        }
+        std::string mode = "update";
+        for (const auto& kv : json_str) {
+            if (kv.first == "mode") mode = lower(kv.second);
+            else {
+                return make_json_error(400, "Bad Request",
+                                       "unknown parameter '" + kv.first + "' for E2 index",
+                                       true, cors_origin, cors_creds);
+            }
+        }
+        if (mode != "build" && mode != "update") {
+            return make_json_error(400, "Bad Request", "mode must be 'build' or 'update'",
+                                   true, cors_origin, cors_creds);
+        }
+
+        IndexCheckpoint cp;
+        {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            const std::filesystem::path data_dir(sec.local_data_dir());
+            std::error_code ec;
+            std::filesystem::create_directories(data_dir, ec);
+            if (ec) {
+                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                       true, cors_origin, cors_creds);
+            }
+            const std::string log_path = (data_dir / "logs.tsv").string();
+            const std::string idx_path = (data_dir / "index.tsv").string();
+            std::string e2_err;
+            const bool ok = (mode == "build")
+                ? build_index(log_path, idx_path, e2_err)
+                : update_index(log_path, idx_path, e2_err);
+            if (!ok) {
+                return make_json_error(500, "Internal Server Error", e2_err, true, cors_origin, cors_creds);
+            }
+            std::string cp_err;
+            load_checkpoint(get_checkpoint_path(idx_path), cp, cp_err);
+        }
+        std::ostringstream out;
+        out << "{\"engine\":\"E2\",\"mode\":\"" << mode
+            << "\",\"checkpoint_valid\":" << (cp.valid ? "true" : "false")
+            << ",\"indexed_records\":" << cp.indexed_records
+            << ",\"log_offset\":" << cp.log_offset
+            << ",\"index_size\":" << cp.index_size << "}";
+        return make_route_resp(200, "OK", out.str());
+    }
+
+    if (path == "/api/admin/e5/recover") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("POST", "POST, OPTIONS", sess, err_resp)) return err_resp;
+
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        std::string report;
+        {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            const std::filesystem::path data_dir(sec.local_data_dir());
+            std::error_code ec;
+            std::filesystem::create_directories(data_dir, ec);
+            if (ec) {
+                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                       true, cors_origin, cors_creds);
+            }
+            const std::string log_path = (data_dir / "logs.tsv").string();
+            const std::string idx_path = (data_dir / "index.tsv").string();
+            if (!recover(log_path, idx_path, report)) {
+                return make_json_error(500, "Internal Server Error", report, true, cors_origin, cors_creds);
+            }
+        }
+        std::ostringstream out;
+        out << "{\"engine\":\"E5\",\"report\":\"" << json_escape(report) << "\"}";
+        return make_route_resp(200, "OK", out.str());
+    }
+
+    if (req.method != "GET" && req.method != "POST") {
+        return make_json_error(405, "Method Not Allowed", "method not allowed; use GET or POST",
+                               false, "", false, 0, "GET, POST, OPTIONS");
+    }
+
+    return make_json_error(
+        404,
+        "Not Found",
+        "endpoint not found; use GET /api/public/search, GET /api/public/sources, GET /api/public/health, or authenticated /api/admin/* endpoints");
+}
+
+namespace {
+
+std::vector<LogRecord> filter_and_redact_records(const std::vector<LogRecord>& records,
+                                                 const std::vector<std::string>& query_tokens,
+                                                 MatchMode mode,
+                                                 std::size_t& out_excluded_count) {
+    std::vector<LogRecord> kept;
+    kept.reserve(records.size());
+    out_excluded_count = 0;
+
+    for (const auto& orig : records) {
+        LogRecord red = orig;
+        red.message = redact_sensitive_text(orig.message);
+        red.source = redact_sensitive_text(orig.source);
+        red.source_dataset = redact_sensitive_text(orig.source_dataset);
+        red.component = redact_sensitive_text(orig.component);
+
+        bool still_matches = true;
+        if (!query_tokens.empty()) {
+            const std::vector<std::string> vis_toks = tokenize(
+                red.message + " " + red.severity + " " + red.source + " " +
+                red.source_dataset + " " + red.component);
+            std::unordered_set<std::string> vis_set(vis_toks.begin(), vis_toks.end());
+
+            if (mode == MatchMode::AND) {
+                for (const auto& qt : query_tokens) {
+                    if (vis_set.find(qt) == vis_set.end()) {
+                        still_matches = false;
+                        break;
+                    }
+                }
+            } else {
+                still_matches = false;
+                for (const auto& qt : query_tokens) {
+                    if (vis_set.find(qt) != vis_set.end()) {
+                        still_matches = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (still_matches) {
+            kept.push_back(std::move(red));
+        } else {
+            ++out_excluded_count;
+        }
+    }
+    return kept;
+}
+
+} // namespace
+
+void filter_public_query_result(QueryResult& res) {
+    if (res.records.empty()) return;
+
+    std::size_t excluded_count = 0;
+    std::vector<LogRecord> kept = filter_and_redact_records(
+        res.records, res.tokens, res.normalized_query.mode, excluded_count);
+
+    const bool unverified_multi_or =
+        (res.tokens.size() > 1 &&
+         res.normalized_query.mode == MatchMode::OR &&
+         res.total_matches > res.records.size());
+
+    if (excluded_count > 0 || unverified_multi_or) {
+        const std::size_t lim = res.normalized_query.limit > 0
+            ? static_cast<std::size_t>(res.normalized_query.limit)
+            : 20;
+        if (res.total_matches <= lim && res.normalized_query.offset == 0) {
+            res.total_matches = kept.size();
+        } else if (kept.empty()) {
+            res.total_matches = 0;
+        } else {
+            res.total_matches = static_cast<std::size_t>(res.normalized_query.offset) + kept.size();
+        }
+    }
+
+    res.records = std::move(kept);
+}
+
+bool execute_public_search(const Query& query,
+                           const PublicSearchPageFn& fetch_fn,
+                           QueryResult& out_result,
+                           std::string& out_error) {
+    out_result = QueryResult{};
+    out_error.clear();
+    const auto t0 = std::chrono::steady_clock::now();
+
+    Query bounded_q = query;
+    if (bounded_q.limit <= 0 || bounded_q.limit > 100) {
+        bounded_q.limit = 20;
+    }
+    if (bounded_q.offset < 0) {
+        bounded_q.offset = 0;
+    }
+
+    // Prevent probing literal secrets/PII directly in the public search query
+    if (!bounded_q.term.empty() && redact_sensitive_text(bounded_q.term) != bounded_q.term) {
+        Query val_q = bounded_q;
+        val_q.term = "!";
+        QueryResult val_res;
+        if (!fetch_fn(val_q, val_res, out_error)) {
+            return false;
+        }
+        out_result = std::move(val_res);
+        out_result.normalized_query.term = bounded_q.term;
+        out_result.normalized_query.limit = bounded_q.limit;
+        out_result.normalized_query.offset = bounded_q.offset;
+        out_result.tokens.clear();
+        out_result.records.clear();
+        out_result.total_matches = 0;
+        return true;
+    }
+
+    const std::vector<std::string> query_tokens = tokenize(bounded_q.term);
+    if (query_tokens.empty()) {
+        if (!fetch_fn(bounded_q, out_result, out_error)) {
+            return false;
+        }
+        std::size_t unused_excl = 0;
+        out_result.records = filter_and_redact_records(
+            out_result.records, query_tokens, out_result.normalized_query.mode, unused_excl);
+        const auto t1 = std::chrono::steady_clock::now();
+        out_result.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
+    constexpr std::int64_t kScanChunkSize = 1000;
+    constexpr std::size_t kMaxPublicScanRows = 5000;
+
+    std::vector<LogRecord> visible_all;
+    Query norm_query = bounded_q;
+    std::vector<std::string> norm_tokens;
+    std::int64_t scan_offset = 0;
+    std::size_t total_scanned = 0;
+    bool have_meta = false;
+
+    while (total_scanned < kMaxPublicScanRows) {
+        const std::size_t remaining_budget = kMaxPublicScanRows - total_scanned;
+        const std::int64_t chunk_lim = static_cast<std::int64_t>(
+            std::min<std::size_t>(static_cast<std::size_t>(kScanChunkSize), remaining_budget));
+
+        Query chunk_q = bounded_q;
+        chunk_q.limit = chunk_lim;
+        chunk_q.offset = scan_offset;
+
+        QueryResult chunk_res;
+        if (!fetch_fn(chunk_q, chunk_res, out_error)) {
+            return false;
+        }
+        if (!have_meta) {
+            norm_query = chunk_res.normalized_query;
+            norm_tokens = chunk_res.tokens;
+            have_meta = true;
+        }
+
+        if (chunk_res.records.empty()) {
+            break;
+        }
+
+        total_scanned += chunk_res.records.size();
+        std::size_t excluded_in_chunk = 0;
+        std::vector<LogRecord> kept_chunk = filter_and_redact_records(
+            chunk_res.records, norm_tokens, norm_query.mode, excluded_in_chunk);
+        visible_all.insert(
+            visible_all.end(),
+            std::make_move_iterator(kept_chunk.begin()),
+            std::make_move_iterator(kept_chunk.end()));
+
+        const std::size_t raw_count = chunk_res.records.size();
+        scan_offset += static_cast<std::int64_t>(raw_count);
+        if (raw_count < static_cast<std::size_t>(chunk_lim) ||
+            total_scanned >= chunk_res.total_matches) {
+            break;
+        }
+    }
+
+    norm_query.limit = bounded_q.limit;
+    norm_query.offset = bounded_q.offset;
+
+    out_result.normalized_query = norm_query;
+    out_result.tokens = std::move(norm_tokens);
+    out_result.total_matches = visible_all.size();
+
+    const std::size_t start_idx = static_cast<std::size_t>(bounded_q.offset);
+    const std::size_t max_take = static_cast<std::size_t>(bounded_q.limit);
+    if (start_idx < visible_all.size()) {
+        const std::size_t take = std::min(max_take, visible_all.size() - start_idx);
+        out_result.records.reserve(take);
+        for (std::size_t i = start_idx; i < start_idx + take; ++i) {
+            out_result.records.push_back(std::move(visible_all[i]));
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_result.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
+}
+
+HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPool* pool) {
+    return handle_http_request(raw_request, pool, &default_security_manager(), "127.0.0.1");
 }
 
 // -----------------------------------------------------------------------------
@@ -519,10 +1788,12 @@ HttpResponse handle_http_request(const std::string& raw_request, PgConnectionPoo
 
 HttpServer::HttpServer(std::size_t worker_count,
                        std::size_t max_pending,
-                       int io_timeout_ms)
+                       int io_timeout_ms,
+                       SecurityManager* security)
     : worker_count_(std::max<std::size_t>(1, worker_count)),
       max_pending_(std::max<std::size_t>(1, max_pending)),
-      io_timeout_ms_(sanitize_io_timeout_ms(io_timeout_ms)) {}
+      io_timeout_ms_(sanitize_io_timeout_ms(io_timeout_ms)),
+      security_(security ? security : &default_security_manager()) {}
 
 HttpServer::~HttpServer() {
     stop();
@@ -646,13 +1917,19 @@ void HttpServer::run_accept_loop() {
         if (accepted) {
             queue_cv_.notify_one();
         } else {
-            apply_socket_timeouts(client, io_timeout_ms_);
+            apply_socket_timeouts(client, std::min(io_timeout_ms_, 250));
             HttpResponse busy = make_json_error(503, "Service Unavailable",
-                                                "server busy; pending request queue full");
+                                                "server busy; pending request queue full",
+                                                false, "", false, 1);
             send_all_and_close(raw_client, format_http_response(busy));
         }
     }
     running_.store(false);
+}
+
+std::size_t HttpServer::pending_count() const {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    return pending_sockets_.size();
 }
 
 void HttpServer::worker_loop() {
@@ -669,19 +1946,25 @@ void HttpServer::worker_loop() {
             client = pending_sockets_.front();
             pending_sockets_.pop_front();
         }
+        active_workers_.fetch_add(1);
         handle_client(client);
+        active_workers_.fetch_sub(1);
     }
 }
 
 void HttpServer::handle_client(std::intptr_t raw_socket) {
     NativeSocket client = static_cast<NativeSocket>(raw_socket);
     apply_socket_timeouts(client, io_timeout_ms_);
+    const std::string client_ip = peer_ip_from_socket(client);
 
     std::string req;
     char buf[4096];
     constexpr std::size_t kMaxHeaderBytes = 16384;
+    constexpr std::size_t kMaxBodyBytes = 16384;
     bool headers_complete = false;
     bool timed_out = false;
+    std::size_t hdr_end = std::string::npos;
+    std::size_t sep_len = 0;
 
     while (req.size() < kMaxHeaderBytes) {
         const std::size_t to_read = std::min<std::size_t>(sizeof(buf), kMaxHeaderBytes - req.size());
@@ -701,8 +1984,17 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
 #endif
         if (n == 0) break;
         req.append(buf, static_cast<std::size_t>(n));
-        if (req.find("\r\n\r\n") != std::string::npos ||
-            req.find("\n\n") != std::string::npos) {
+        const auto crlf = req.find("\r\n\r\n");
+        const auto lf = req.find("\n\n");
+        if (crlf != std::string::npos && (lf == std::string::npos || crlf < lf)) {
+            hdr_end = crlf;
+            sep_len = 4;
+            headers_complete = true;
+            break;
+        }
+        if (lf != std::string::npos) {
+            hdr_end = lf;
+            sep_len = 2;
             headers_complete = true;
             break;
         }
@@ -728,7 +2020,66 @@ void HttpServer::handle_client(std::intptr_t raw_socket) {
         return;
     }
 
-    HttpResponse resp = handle_http_request(req, pool_);
+    if (!headers_complete) {
+        HttpResponse resp = make_json_error(400, "Bad Request",
+                                            "incomplete HTTP request headers");
+        send_all_and_close(raw_socket, format_http_response(resp));
+        return;
+    }
+
+    const ParsedHttpInput hdr_meta = parse_raw_http_input(req.substr(0, hdr_end + sep_len));
+    if (hdr_meta.unsupported_transfer_encoding) {
+        HttpResponse resp = make_json_error(501, "Not Implemented", "Transfer-Encoding is not supported");
+        send_all_and_close(raw_socket, format_http_response(resp));
+        return;
+    }
+    if (hdr_meta.bad_content_length) {
+        HttpResponse resp = make_json_error(400, "Bad Request", "invalid Content-Length header");
+        send_all_and_close(raw_socket, format_http_response(resp));
+        return;
+    }
+    if (hdr_meta.has_content_length && hdr_meta.content_length > kMaxBodyBytes) {
+        HttpResponse resp = make_json_error(413, "Payload Too Large",
+                                            "request body exceeds maximum allowed size");
+        send_all_and_close(raw_socket, format_http_response(resp));
+        return;
+    }
+
+    if (hdr_meta.has_content_length && hdr_meta.content_length > 0) {
+        const std::size_t target_total = hdr_end + sep_len + hdr_meta.content_length;
+        bool body_timed_out = false;
+        while (req.size() < target_total) {
+            const std::size_t remaining = target_total - req.size();
+            const std::size_t to_read = std::min<std::size_t>(sizeof(buf), remaining);
+#ifdef _WIN32
+            int n = ::recv(client, buf, static_cast<int>(to_read), 0);
+            if (n < 0) {
+                if (WSAGetLastError() == WSAETIMEDOUT) body_timed_out = true;
+                break;
+            }
+#else
+            ssize_t n = ::recv(client, buf, to_read, 0);
+            if (n < 0) {
+                if (errno == EINTR && !stopping_.load()) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) body_timed_out = true;
+                break;
+            }
+#endif
+            if (n == 0) break;
+            req.append(buf, static_cast<std::size_t>(n));
+        }
+        if (body_timed_out && req.size() < target_total) {
+            HttpResponse resp = make_json_error(408, "Request Timeout",
+                                                "request timed out before body completed");
+            send_all_and_close(raw_socket, format_http_response(resp));
+            return;
+        }
+        if (req.size() > target_total) {
+            req.resize(target_total);
+        }
+    }
+
+    HttpResponse resp = handle_http_request(req, pool_, security_, client_ip);
     send_all_and_close(raw_socket, format_http_response(resp));
 }
 

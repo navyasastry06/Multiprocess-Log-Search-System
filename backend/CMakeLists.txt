@@ -31,11 +31,19 @@ else()
   set(LOGSEARCH_PG_LIBS PostgreSQL::PostgreSQL)
 endif()
 
+find_package(OpenSSL QUIET)
+if(NOT OpenSSL_FOUND AND WIN32)
+  set(OPENSSL_ROOT_DIR "C:/msys64/ucrt64")
+  find_package(OpenSSL REQUIRED)
+elseif(NOT OpenSSL_FOUND)
+  find_package(OpenSSL REQUIRED)
+endif()
+
 add_executable(logsearch
     src/main.cpp src/common.cpp src/db.cpp src/e1_ingestion.cpp
-    src/e2_index.cpp src/e3_query.cpp src/e4_http.cpp src/e5_recovery.cpp)
+    src/e2_index.cpp src/e3_query.cpp src/e4_http.cpp src/e4_security.cpp src/e5_recovery.cpp)
 target_include_directories(logsearch PRIVATE include ${LOGSEARCH_PG_INCLUDES})
-target_link_libraries(logsearch PRIVATE ${LOGSEARCH_PG_LIBS})
+target_link_libraries(logsearch PRIVATE ${LOGSEARCH_PG_LIBS} OpenSSL::Crypto)
 if(WIN32)
   target_link_libraries(logsearch PRIVATE ws2_32)
 elseif(UNIX)
@@ -45,9 +53,9 @@ endif()
 enable_testing()
 add_executable(unit_tests
     tests/unit_tests.cpp src/common.cpp src/db.cpp src/e1_ingestion.cpp
-    src/e2_index.cpp src/e3_query.cpp src/e4_http.cpp src/e5_recovery.cpp)
+    src/e2_index.cpp src/e3_query.cpp src/e4_http.cpp src/e4_security.cpp src/e5_recovery.cpp)
 target_include_directories(unit_tests PRIVATE include ${LOGSEARCH_PG_INCLUDES})
-target_link_libraries(unit_tests PRIVATE ${LOGSEARCH_PG_LIBS})
+target_link_libraries(unit_tests PRIVATE ${LOGSEARCH_PG_LIBS} OpenSSL::Crypto)
 if(WIN32)
   target_link_libraries(unit_tests PRIVATE ws2_32)
 elseif(UNIX)
