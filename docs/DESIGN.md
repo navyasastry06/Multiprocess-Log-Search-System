@@ -1,3 +1,5 @@
+> **Note:** This is a historical architecture baseline preserved for project context. For current Windows build instructions, live PostgreSQL/Supabase schema usage (`logs`, `source`, `index_term`, `record_term`), E4 HTTP security/API endpoints, and frontend setup, see the root [README.md](../README.md).
+
 # DESIGN.md — Log Analytics System: Database and Architecture Design
 
 **Project:** Log Analytics System  

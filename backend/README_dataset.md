@@ -1,3 +1,5 @@
+> **Note:** Historical dataset preparation notes (including legacy MySQL import notes). The active database integration uses PostgreSQL/Supabase (`backend/src/db.cpp`, `backend/src/e3_query.cpp`); see the root [README.md](../README.md) for current setup and environment configuration.
+
 # Unified Log Dataset (15 CSV sources)
 
 ## Files

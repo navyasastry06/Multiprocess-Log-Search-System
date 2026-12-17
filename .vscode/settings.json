@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "C:/Users/navya sastry/Mini-Project/backend"
+    "cmake.sourceDirectory": "C:/Users/navya sastry/Mini-Project/backend",
+    "python.terminal.useEnvFile": true
 }

@@ -1,3 +1,5 @@
+> **Note:** This handover guide documents the E2 inverted-index engine's internal design. Downstream E3/E4 details in Section 1 predate live PostgreSQL/Supabase search, Winsock2 HTTP server support, and E4 security; see the root [README.md](../README.md) for current build, API, and system documentation.
+
 # Developer Handover Guide: E2 Persistent Inverted Indexing Engine
 
 This technical handover document provides an exhaustive, source-verified reference for the **E2 Persistent Inverted Indexing Engine** in the Multiprocess Log Search System. It is designed for engineers integrating E2 with the **E3 Query Processing Engine** or maintaining downstream components.

@@ -1,3 +1,5 @@
+> **Note:** Historical database conceptual-vs-physical mapping preserved for reference. Current E3 queries in `backend/src/e3_query.cpp` use PostgreSQL/Supabase tables `public.logs`, `public.source`, `public.index_term`, and `public.record_term`; see the root [README.md](../README.md) for current details.
+
 ## **1. Conceptual Database Design (ER Diagram)**
 
 The conceptual database design represents the logical structure of the Log Analytics System using entities, attributes, and relationships. It includes six entities: `LOG`, `SOURCE`, `EVENT`, `SEVERITY`, `INDEX_TERM`, and `RECORD_TERM`.
