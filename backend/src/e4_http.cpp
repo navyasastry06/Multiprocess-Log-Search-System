@@ -757,13 +757,25 @@ void send_all_and_close(std::intptr_t raw_sock, const std::string& wire) {
         tv.tv_usec = poll_us;
 #ifdef _WIN32
         const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
-        if (ready <= 0) break;
+        if (ready < 0) break;
+        if (ready == 0) {
+            if (drained == 0) continue;
+            break;
+        }
         const int r = ::recv(sock, drain_buf, sizeof(drain_buf), 0);
         if (r <= 0) break;
 #else
         const int ready = ::select(sock + 1, &rfds, nullptr, nullptr, &tv);
-        if (ready <= 0) break;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) {
+            if (drained == 0) continue;
+            break;
+        }
         const ssize_t r = ::recv(sock, drain_buf, sizeof(drain_buf), 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
 #endif
         drained += static_cast<std::size_t>(r);

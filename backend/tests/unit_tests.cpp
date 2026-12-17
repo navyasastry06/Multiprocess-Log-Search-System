@@ -2682,16 +2682,33 @@ static void test_phase6_concurrency_and_reliability() {
         }
     };
 
+    thread_local int tl_last_recv_err = 0;
+
     auto recv_all_and_close = [&](std::intptr_t raw) -> std::string {
         std::string resp;
         char buf[4096];
+        tl_last_recv_err = 0;
         for (;;) {
 #ifdef _WIN32
             int n = ::recv(static_cast<SOCKET>(raw), buf, sizeof(buf), 0);
+            if (n < 0) {
+                tl_last_recv_err = WSAGetLastError();
+                std::cerr << "[recv_all_and_close] WSA error " << tl_last_recv_err
+                          << " after receiving " << resp.size() << " bytes\n";
+                break;
+            }
 #else
             ssize_t n = ::recv(static_cast<int>(raw), buf, sizeof(buf), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                tl_last_recv_err = errno;
+                std::cerr << "[recv_all_and_close] recv errno " << tl_last_recv_err
+                          << " (" << std::strerror(tl_last_recv_err)
+                          << ") after receiving " << resp.size() << " bytes\n";
+                break;
+            }
 #endif
-            if (n <= 0) break;
+            if (n == 0) break;
             resp.append(buf, static_cast<std::size_t>(n));
         }
         close_sock(raw);
@@ -2704,8 +2721,14 @@ static void test_phase6_concurrency_and_reliability() {
         return recv_all_and_close(s);
     };
 
-    auto verify_http_wire = [](const std::string& raw, const std::string& expected_status) {
+    auto verify_http_wire = [&](const std::string& raw, const std::string& expected_status) {
         const auto sep = raw.find("\r\n\r\n");
+        if (sep == std::string::npos) {
+            std::cerr << "[verify_http_wire] Missing HTTP separator (expected '" << expected_status
+                      << "'): size=" << raw.size()
+                      << ", last_recv_err=" << tl_last_recv_err
+                      << ", preview='" << raw.substr(0, std::min<std::size_t>(raw.size(), 120)) << "'\n";
+        }
         TEST_CHECK(sep != std::string::npos);
         const std::string head = raw.substr(0, sep);
         const std::string head_lines = head + "\r\n";
