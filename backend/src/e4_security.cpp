@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -1103,11 +1104,42 @@ void SecurityManager::reset_rate_limits() {
 void SecurityManager::set_local_data_dir(const std::string& dir) {
     std::lock_guard<std::mutex> lock(config_mutex_);
     local_data_dir_ = dir.empty() ? "data" : dir;
+    const std::filesystem::path base(local_data_dir_);
+    local_log_path_ = (base / "logs.tsv").string();
+    local_index_path_ = (base / "index.tsv").string();
 }
 
 std::string SecurityManager::local_data_dir() const {
     std::lock_guard<std::mutex> lock(config_mutex_);
     return local_data_dir_;
+}
+
+void SecurityManager::set_local_log_and_index_paths(const std::string& log_path, const std::string& index_path) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    local_log_path_ = log_path.empty() ? "data/logs.tsv" : log_path;
+    local_index_path_ = index_path.empty() ? "data/index.tsv" : index_path;
+    const std::filesystem::path parent = std::filesystem::path(local_log_path_).parent_path();
+    local_data_dir_ = parent.empty() ? "." : parent.string();
+}
+
+std::string SecurityManager::local_log_path() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return local_log_path_;
+}
+
+std::string SecurityManager::local_index_path() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return local_index_path_;
+}
+
+void SecurityManager::set_producer_tsv_mode(bool enabled) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    producer_tsv_mode_ = enabled;
+}
+
+bool SecurityManager::producer_tsv_mode() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return producer_tsv_mode_;
 }
 
 void SecurityManager::set_allowed_origins(const std::vector<std::string>& origins) {

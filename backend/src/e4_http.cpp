@@ -442,13 +442,16 @@ bool parse_json_flat_object(const std::string& body,
     return true;
 }
 
-std::string serialize_health_json(const HealthStatus& hs, bool ok, const std::string& admin_user = "") {
+std::string serialize_health_json(const HealthStatus& hs,
+                                  bool ok,
+                                  const std::string& admin_user = "",
+                                  const std::string& backend_name = "postgresql") {
     std::ostringstream out;
     out << std::fixed << std::setprecision(3);
     out << "{"
         << "\"status\":\"" << (ok ? "ok" : "unavailable") << "\","
         << "\"engine\":\"E4\","
-        << "\"backend\":\"postgresql\","
+        << "\"backend\":\"" << json_escape(backend_name) << "\","
         << "\"e3_ready\":" << (ok ? "true" : "false") << ","
         << "\"db_connected\":" << (hs.db_connected ? "true" : "false") << ","
         << "\"index_populated\":" << (hs.index_populated ? "true" : "false") << ","
@@ -1121,6 +1124,28 @@ HttpResponse handle_http_request(const std::string& raw_request,
         return r;
     };
 
+    const bool use_tsv_mode = (pool == nullptr && sec.producer_tsv_mode());
+    const std::string tsv_log_path = sec.local_log_path();
+    const std::string tsv_idx_path = sec.local_index_path();
+
+    auto fetch_tsv_page = [&](const Query& fq, QueryResult& fres, std::string& ferr) -> bool {
+        std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+        if (search_logs_tsv(tsv_log_path, tsv_idx_path, fq, fres, ferr)) {
+            return true;
+        }
+        std::error_code ec;
+        const bool has_idx = std::filesystem::exists(tsv_idx_path, ec);
+        const bool has_cp = std::filesystem::exists(get_checkpoint_path(tsv_idx_path), ec);
+        if (!is_query_validation_error_msg(ferr) && !has_idx && !has_cp) {
+            fres.total_matches = 0;
+            fres.candidate_count = 0;
+            fres.records.clear();
+            ferr.clear();
+            return true;
+        }
+        return false;
+    };
+
     // -------------------------------------------------------------------------
     // Authentication Endpoints (Single Admin Provisioned via Environment)
     // -------------------------------------------------------------------------
@@ -1242,7 +1267,13 @@ HttpResponse handle_http_request(const std::string& raw_request,
                                    false, "", false, retry_after);
         }
         HealthStatus hs;
-        const bool ok = check_health(hs, pool);
+        bool ok = false;
+        if (use_tsv_mode) {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            ok = check_health_tsv(tsv_log_path, tsv_idx_path, hs);
+        } else {
+            ok = check_health(hs, pool);
+        }
         return make_route_resp(ok ? 200 : 503,
                                ok ? "OK" : "Service Unavailable",
                                serialize_public_health_json(ok));
@@ -1261,7 +1292,14 @@ HttpResponse handle_http_request(const std::string& raw_request,
         }
         std::vector<std::string> sources;
         std::string error;
-        if (!list_sources(sources, error, pool)) {
+        bool ok = false;
+        if (use_tsv_mode) {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            ok = list_sources_tsv(tsv_log_path, tsv_idx_path, sources, error);
+        } else {
+            ok = list_sources(sources, error, pool);
+        }
+        if (!ok) {
             return make_json_error(503, "Service Unavailable",
                                    "search service is temporarily unavailable");
         }
@@ -1288,8 +1326,10 @@ HttpResponse handle_http_request(const std::string& raw_request,
 
         QueryResult res;
         std::string error;
-        const auto e3_fetch = [pool](const Query& fq, QueryResult& fres, std::string& ferr) {
-            return search_logs(fq, fres, ferr, pool);
+        const auto e3_fetch = [&](const Query& fq, QueryResult& fres, std::string& ferr) {
+            return use_tsv_mode
+                ? fetch_tsv_page(fq, fres, ferr)
+                : search_logs(fq, fres, ferr, pool);
         };
         if (!execute_public_search(q, e3_fetch, res, error)) {
             if (is_query_validation_error_msg(error)) {
@@ -1340,8 +1380,15 @@ HttpResponse handle_http_request(const std::string& raw_request,
         if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
 
         HealthStatus hs;
-        const bool ok = check_health(hs, pool);
-        const std::string body = serialize_health_json(hs, ok, sess.username);
+        bool ok = false;
+        if (use_tsv_mode) {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            ok = check_health_tsv(tsv_log_path, tsv_idx_path, hs);
+        } else {
+            ok = check_health(hs, pool);
+        }
+        const std::string body = serialize_health_json(
+            hs, ok, sess.username, use_tsv_mode ? "local_tsv" : "postgresql");
         return make_route_resp(ok ? 200 : 503, ok ? "OK" : "Service Unavailable", body);
     }
 
@@ -1352,7 +1399,14 @@ HttpResponse handle_http_request(const std::string& raw_request,
 
         std::vector<std::string> sources;
         std::string error;
-        if (!list_sources(sources, error, pool)) {
+        bool ok = false;
+        if (use_tsv_mode) {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            ok = list_sources_tsv(tsv_log_path, tsv_idx_path, sources, error);
+        } else {
+            ok = list_sources(sources, error, pool);
+        }
+        if (!ok) {
             return make_json_error(503, "Service Unavailable", error, true, cors_origin, cors_creds);
         }
         return make_route_resp(200, "OK", serialize_sources_json(sources));
@@ -1371,7 +1425,10 @@ HttpResponse handle_http_request(const std::string& raw_request,
 
         QueryResult res;
         std::string error;
-        if (!search_logs(q, res, error, pool)) {
+        const bool ok = use_tsv_mode
+            ? fetch_tsv_page(q, res, error)
+            : search_logs(q, res, error, pool);
+        if (!ok) {
             if (is_query_validation_error_msg(error)) {
                 return make_json_error(400, "Bad Request", error, true, cors_origin, cors_creds);
             }
@@ -1386,7 +1443,10 @@ HttpResponse handle_http_request(const std::string& raw_request,
         if (!require_admin("GET", "GET, OPTIONS", sess, err_resp)) return err_resp;
 
         HealthStatus hs;
-        const bool e3_ok = check_health(hs, pool);
+        bool e3_ok = false;
+        if (!use_tsv_mode) {
+            e3_ok = check_health(hs, pool);
+        }
 
         std::string data_dir;
         bool log_exists = false;
@@ -1395,9 +1455,11 @@ HttpResponse handle_http_request(const std::string& raw_request,
         {
             std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
             data_dir = sec.local_data_dir();
-            const std::filesystem::path base_dir(data_dir);
-            const std::filesystem::path log_p = base_dir / "logs.tsv";
-            const std::filesystem::path idx_p = base_dir / "index.tsv";
+            const std::filesystem::path log_p(sec.local_log_path());
+            const std::filesystem::path idx_p(sec.local_index_path());
+            if (use_tsv_mode) {
+                e3_ok = check_health_tsv(log_p.string(), idx_p.string(), hs);
+            }
             std::error_code ec;
             log_exists = std::filesystem::exists(log_p, ec);
             index_exists = std::filesystem::exists(idx_p, ec);
@@ -1427,49 +1489,136 @@ HttpResponse handle_http_request(const std::string& raw_request,
         if (!parse_json_flat_object(exact_body, json_str, json_int, parse_err)) {
             return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
         }
-        if (!json_str.empty()) {
-            return make_json_error(400, "Bad Request", "unexpected string parameter in E1 produce request",
-                                   true, cors_origin, cors_creds);
-        }
-        std::int64_t count = 100;
-        std::int64_t producer_id = 1;
+
+        ProducerBatchConfig cfg;
+        bool has_records_per_producer = false;
+        bool has_legacy_count = false;
+        bool has_start_producer_id = false;
+        bool has_legacy_producer_id = false;
+        std::int64_t producer_count = 1;
+        std::int64_t records_per_producer = 100;
+        std::int64_t start_producer_id = 1;
+
         for (const auto& kv : json_int) {
-            if (kv.first == "count") count = kv.second;
-            else if (kv.first == "producer_id") producer_id = kv.second;
-            else {
+            if (kv.first == "producer_count") {
+                producer_count = kv.second;
+            } else if (kv.first == "records_per_producer") {
+                has_records_per_producer = true;
+                records_per_producer = kv.second;
+            } else if (kv.first == "count") {
+                has_legacy_count = true;
+                records_per_producer = kv.second;
+            } else if (kv.first == "start_producer_id") {
+                has_start_producer_id = true;
+                start_producer_id = kv.second;
+            } else if (kv.first == "producer_id") {
+                has_legacy_producer_id = true;
+                start_producer_id = kv.second;
+            } else {
                 return make_json_error(400, "Bad Request",
                                        "unknown parameter '" + kv.first + "' for E1 produce",
                                        true, cors_origin, cors_creds);
             }
         }
-        if (count < 1 || count > 10000 || producer_id < 1 || producer_id > 1000) {
+        if (has_records_per_producer && has_legacy_count) {
             return make_json_error(400, "Bad Request",
-                                   "count must be 1..10000 and producer_id must be 1..1000",
+                                   "conflicting records_per_producer and count parameters",
+                                   true, cors_origin, cors_creds);
+        }
+        if (has_start_producer_id && has_legacy_producer_id) {
+            return make_json_error(400, "Bad Request",
+                                   "conflicting start_producer_id and producer_id parameters",
                                    true, cors_origin, cors_creds);
         }
 
+        for (const auto& kv : json_str) {
+            if (kv.first == "severity") cfg.severity = kv.second;
+            else if (kv.first == "source") cfg.source = kv.second;
+            else if (kv.first == "message") cfg.message = kv.second;
+            else {
+                return make_json_error(400, "Bad Request",
+                                       "unknown string parameter '" + kv.first + "' for E1 produce",
+                                       true, cors_origin, cors_creds);
+            }
+        }
+
+        if (producer_count < 1 || producer_count > 1000 ||
+            records_per_producer < 1 || records_per_producer > 100000 ||
+            start_producer_id < 1 || start_producer_id > 1000000) {
+            return make_json_error(
+                400,
+                "Bad Request",
+                "producer_count must be 1..1000, records_per_producer 1..100000, and start_producer_id 1..1000000",
+                true,
+                cors_origin,
+                cors_creds);
+        }
+
+        cfg.producer_count = static_cast<int>(producer_count);
+        cfg.records_per_producer = static_cast<int>(records_per_producer);
+        cfg.start_producer_id = static_cast<int>(start_producer_id);
+
+        ProducerBatchResult batch_res;
         bool notified = false;
         {
             std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
-            const std::filesystem::path data_dir(sec.local_data_dir());
-            std::error_code ec;
-            std::filesystem::create_directories(data_dir, ec);
-            if (ec) {
-                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
-                                       true, cors_origin, cors_creds);
+            const std::string log_path = sec.local_log_path();
+            const std::filesystem::path log_parent = std::filesystem::path(log_path).parent_path();
+            if (!log_parent.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(log_parent, ec);
+                if (ec) {
+                    return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                           true, cors_origin, cors_creds);
+                }
             }
-            const std::string log_path = (data_dir / "logs.tsv").string();
             std::string e1_err;
-            if (!generate_records(log_path, static_cast<int>(count), static_cast<int>(producer_id), e1_err)) {
-                return make_json_error(500, "Internal Server Error", e1_err, true, cors_origin, cors_creds);
+            if (!generate_records_batch(log_path, cfg, batch_res, e1_err)) {
+                const bool is_validation_err =
+                    e1_err.rfind("invalid ", 0) == 0 ||
+                    e1_err.rfind("severity ", 0) == 0 ||
+                    e1_err.rfind("source ", 0) == 0 ||
+                    e1_err.rfind("message ", 0) == 0 ||
+                    e1_err.rfind("producer_count ", 0) == 0 ||
+                    e1_err.rfind("records_per_producer ", 0) == 0 ||
+                    e1_err.rfind("start_producer_id ", 0) == 0 ||
+                    e1_err.rfind("producer_id ", 0) == 0;
+                return make_json_error(
+                    is_validation_err ? 400 : 500,
+                    is_validation_err ? "Bad Request" : "Internal Server Error",
+                    e1_err,
+                    true,
+                    cors_origin,
+                    cors_creds);
             }
             std::string notify_err;
             notified = notify_records_available(notify_err);
         }
+
         std::ostringstream out;
-        out << "{\"engine\":\"E1\",\"operation\":\"generate_records\",\"count\":" << count
-            << ",\"producer_id\":" << producer_id
-            << ",\"notified\":" << (notified ? "true" : "false") << "}";
+        out << "{\"engine\":\"E1\",\"operation\":\"generate_records_batch\""
+            << ",\"producer_count\":" << batch_res.producer_count
+            << ",\"records_per_producer\":" << batch_res.records_per_producer
+            << ",\"start_producer_id\":" << cfg.start_producer_id
+            << ",\"requested_records\":" << batch_res.requested_records
+            << ",\"records_written\":" << batch_res.records_written
+            << ",\"count\":" << batch_res.records_written
+            << ",\"producer_id\":" << cfg.start_producer_id
+            << ",\"notified\":" << (notified ? "true" : "false")
+            << ",\"producers\":[";
+        for (std::size_t i = 0; i < batch_res.producers.size(); ++i) {
+            if (i > 0) out << ',';
+            const auto& ps = batch_res.producers[i];
+            out << "{\"producer_id\":" << ps.producer_id
+                << ",\"requested_records\":" << ps.requested_records
+                << ",\"records_written\":" << ps.records_written
+                << ",\"ok\":" << (ps.ok ? "true" : "false");
+            if (!ps.error.empty()) {
+                out << ",\"error\":\"" << json_escape(ps.error) << "\"";
+            }
+            out << "}";
+        }
+        out << "]}";
         return make_route_resp(200, "OK", out.str());
     }
 
@@ -1509,15 +1658,19 @@ HttpResponse handle_http_request(const std::string& raw_request,
         IndexCheckpoint cp;
         {
             std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
-            const std::filesystem::path data_dir(sec.local_data_dir());
-            std::error_code ec;
-            std::filesystem::create_directories(data_dir, ec);
-            if (ec) {
-                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
-                                       true, cors_origin, cors_creds);
+            const std::string log_path = sec.local_log_path();
+            const std::string idx_path = sec.local_index_path();
+            for (const auto& p : {std::filesystem::path(log_path).parent_path(),
+                                  std::filesystem::path(idx_path).parent_path()}) {
+                if (!p.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(p, ec);
+                    if (ec) {
+                        return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                               true, cors_origin, cors_creds);
+                    }
+                }
             }
-            const std::string log_path = (data_dir / "logs.tsv").string();
-            const std::string idx_path = (data_dir / "index.tsv").string();
             std::string e2_err;
             const bool ok = (mode == "build")
                 ? build_index(log_path, idx_path, e2_err)
@@ -1546,25 +1699,70 @@ HttpResponse handle_http_request(const std::string& raw_request,
             return make_json_error(400, "Bad Request", "Content-Type must be application/json",
                                    true, cors_origin, cors_creds);
         }
+        RecoveryStats stats;
         std::string report;
         {
             std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
-            const std::filesystem::path data_dir(sec.local_data_dir());
-            std::error_code ec;
-            std::filesystem::create_directories(data_dir, ec);
-            if (ec) {
-                return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
-                                       true, cors_origin, cors_creds);
+            const std::string log_path = sec.local_log_path();
+            const std::string idx_path = sec.local_index_path();
+            for (const auto& p : {std::filesystem::path(log_path).parent_path(),
+                                  std::filesystem::path(idx_path).parent_path()}) {
+                if (!p.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(p, ec);
+                    if (ec) {
+                        return make_json_error(500, "Internal Server Error", "failed to prepare local data directory",
+                                               true, cors_origin, cors_creds);
+                    }
+                }
             }
-            const std::string log_path = (data_dir / "logs.tsv").string();
-            const std::string idx_path = (data_dir / "index.tsv").string();
-            if (!recover(log_path, idx_path, report)) {
+            if (!recover_dataset(log_path, idx_path, stats, report)) {
                 return make_json_error(500, "Internal Server Error", report, true, cors_origin, cors_creds);
             }
         }
         std::ostringstream out;
-        out << "{\"engine\":\"E5\",\"report\":\"" << json_escape(report) << "\"}";
+        out << "{\"engine\":\"E5\""
+            << ",\"log_existed\":" << (stats.log_existed ? "true" : "false")
+            << ",\"truncated_incomplete_tail\":" << (stats.truncated_incomplete_tail ? "true" : "false")
+            << ",\"surviving_records\":" << stats.surviving_records
+            << ",\"corrupt_lines_removed\":" << stats.corrupt_lines_removed
+            << ",\"duplicate_records_removed\":" << stats.duplicate_records_removed
+            << ",\"indexed_records\":" << stats.indexed_records
+            << ",\"checkpoint_valid\":" << (stats.checkpoint_valid ? "true" : "false")
+            << ",\"report\":\"" << json_escape(report) << "\"}";
         return make_route_resp(200, "OK", out.str());
+    }
+
+    if (path == "/api/admin/e5/reset") {
+        SessionInfo sess;
+        HttpResponse err_resp;
+        if (!require_admin("POST", "POST, OPTIONS", sess, err_resp)) return err_resp;
+
+        if (req.content_type != "application/json") {
+            return make_json_error(400, "Bad Request", "Content-Type must be application/json",
+                                   true, cors_origin, cors_creds);
+        }
+        std::unordered_map<std::string, std::string> json_str;
+        std::unordered_map<std::string, std::int64_t> json_int;
+        std::string parse_err;
+        if (!parse_json_flat_object(exact_body, json_str, json_int, parse_err)) {
+            return make_json_error(400, "Bad Request", parse_err, true, cors_origin, cors_creds);
+        }
+        if (!json_int.empty() || json_str.size() != 1 || json_str["confirm"] != "RESET") {
+            return make_json_error(400, "Bad Request",
+                                   "explicit dataset reset confirmation {\"confirm\":\"RESET\"} is required",
+                                   true, cors_origin, cors_creds);
+        }
+
+        {
+            std::lock_guard<std::mutex> engine_lock(sec.local_engine_mutex());
+            std::string reset_err;
+            if (!reset_dataset(sec.local_log_path(), sec.local_index_path(), reset_err)) {
+                return make_json_error(500, "Internal Server Error", reset_err, true, cors_origin, cors_creds);
+            }
+        }
+        return make_route_resp(200, "OK",
+                               "{\"engine\":\"E5\",\"operation\":\"reset_dataset\",\"reset\":true}");
     }
 
     if (req.method != "GET" && req.method != "POST") {
@@ -2131,6 +2329,9 @@ void HttpServer::stop_locked() {
 }
 
 int serve_http(int port, PgConnectionPool* pool) {
+    if (pool == nullptr) {
+        default_security_manager().set_producer_tsv_mode(true);
+    }
     HttpServer server(8, 64);
     std::string error;
     if (!server.start(port, pool, error)) {
@@ -2144,8 +2345,8 @@ int serve_http(int port, PgConnectionPool* pool) {
 }
 
 int serve_http(const std::string& log_path, const std::string& index_path, int port) {
-    (void)log_path;
-    (void)index_path;
+    default_security_manager().set_local_log_and_index_paths(log_path, index_path);
+    default_security_manager().set_producer_tsv_mode(true);
     return serve_http(port, nullptr);
 }
 

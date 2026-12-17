@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -172,6 +173,102 @@ LogRecord row_to_record(const PgResult& res, int row, int col_offset) {
     r.event_id = res.value(row, col_offset + 9);
     r.event_template = res.value(row, col_offset + 10);
     return r;
+}
+
+bool validate_tsv_index_state(const std::string& log_path,
+                              const std::string& index_path,
+                              IndexCheckpoint& out_cp,
+                              std::string& error) {
+    out_cp = IndexCheckpoint{};
+    std::error_code ec;
+    if (!std::filesystem::exists(log_path, ec) || ec) {
+        error = "log file does not exist: " + log_path;
+        return false;
+    }
+    if (!std::filesystem::exists(index_path, ec) || ec) {
+        error = "index file does not exist: " + index_path;
+        return false;
+    }
+
+    const std::uint64_t actual_log_size = std::filesystem::file_size(log_path, ec);
+    if (ec) {
+        error = "cannot stat log file: " + log_path;
+        return false;
+    }
+    const std::uint64_t actual_index_size = std::filesystem::file_size(index_path, ec);
+    if (ec) {
+        error = "cannot stat index file: " + index_path;
+        return false;
+    }
+
+    const std::string cp_path = get_checkpoint_path(index_path);
+    std::string cp_err;
+    if (!load_checkpoint(cp_path, out_cp, cp_err) || !out_cp.valid) {
+        error = cp_err.empty() ? ("invalid or missing checkpoint file: " + cp_path) : cp_err;
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+
+    if (out_cp.index_size != actual_index_size) {
+        error = "index file size mismatch against checkpoint";
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+
+    std::uint64_t actual_checksum = 0;
+    std::string chk_err;
+    if (!compute_index_checksum(index_path, actual_checksum, chk_err)) {
+        error = chk_err.empty() ? "failed to compute index checksum" : chk_err;
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+    if (actual_checksum != out_cp.index_checksum) {
+        error = "index checksum mismatch against checkpoint";
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+
+    if (out_cp.log_offset > actual_log_size) {
+        error = "checkpoint log offset exceeds log file size";
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+
+    std::uint64_t actual_fp = 0;
+    std::string fp_err;
+    if (!compute_log_fingerprint(log_path, out_cp.log_offset, actual_fp, fp_err)) {
+        error = fp_err.empty() ? "failed to compute log prefix fingerprint" : fp_err;
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+    if (actual_fp != out_cp.log_fingerprint) {
+        error = "log prefix fingerprint mismatch against checkpoint";
+        out_cp = IndexCheckpoint{};
+        return false;
+    }
+
+    return true;
+}
+
+void split_tsv_source(const std::string& raw_source,
+                      std::string& out_dataset,
+                      std::string& out_component) {
+    const auto slash = raw_source.find('/');
+    if (slash == std::string::npos) {
+        out_dataset = raw_source;
+        out_component.clear();
+    } else {
+        out_dataset = raw_source.substr(0, slash);
+        out_component = raw_source.substr(slash + 1);
+    }
+}
+
+void enrich_tsv_record(LogRecord& r) {
+    r.record_id = std::to_string(r.id);
+    r.timestamp_is_complete = (r.timestamp > 0);
+    r.severity_raw = r.severity;
+    r.severity = r.severity.empty() ? "UNKNOWN" : normalize_severity(r.severity);
+    split_tsv_source(r.source, r.source_dataset, r.component);
 }
 
 } // namespace
@@ -565,39 +662,78 @@ std::vector<LogRecord> search_logs(const Query& query, std::string& error) {
     return std::move(res.records);
 }
 
-std::vector<LogRecord> search_logs_tsv(const std::string& log_path,
-                                       const std::string& index_path,
-                                       const Query& query,
-                                       std::string& error) {
+bool search_logs_tsv(const std::string& log_path,
+                     const std::string& index_path,
+                     const Query& query,
+                     QueryResult& result,
+                     std::string& error) {
     error.clear();
+    result = QueryResult{};
+    const auto total_t0 = std::chrono::steady_clock::now();
+
     Query norm;
     std::vector<std::string> tokens;
     std::string filter_dataset;
     std::string filter_component;
     if (!validate_and_normalize_query(query, norm, tokens, filter_dataset, filter_component, error)) {
-        return {};
+        return false;
+    }
+
+    result.normalized_query = norm;
+    result.tokens = tokens;
+
+    const bool has_filters = !norm.severity.empty() || !filter_dataset.empty() ||
+                             !filter_component.empty() || norm.from_ts > 0 ||
+                             norm.to_ts < INT64_MAX;
+
+    if (tokens.empty() && (!norm.term.empty() || !has_filters)) {
+        const auto total_t1 = std::chrono::steady_clock::now();
+        result.latency_ms = std::chrono::duration<double, std::milli>(total_t1 - total_t0).count();
+        return true;
+    }
+
+    const auto cand_t0 = std::chrono::steady_clock::now();
+    IndexCheckpoint cp;
+    if (!validate_tsv_index_state(log_path, index_path, cp, error)) {
+        return false;
     }
 
     InvertedIndex idx;
-    if (!load_index(index_path, idx, error)) return {};
+    if (!load_index(index_path, idx, error)) {
+        return false;
+    }
 
     std::set<unsigned long long> ids;
-    bool use_id_set = false;
-    if (!tokens.empty()) {
-        use_id_set = true;
+    const bool use_id_set = !tokens.empty();
+    if (use_id_set) {
         if (norm.mode == MatchMode::AND) {
             auto first_it = idx.find(tokens[0]);
-            if (first_it == idx.end()) return {};
+            if (first_it == idx.end()) {
+                const auto cand_t1 = std::chrono::steady_clock::now();
+                result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                return true;
+            }
             ids = first_it->second;
             for (std::size_t i = 1; i < tokens.size(); ++i) {
                 auto it = idx.find(tokens[i]);
-                if (it == idx.end()) return {};
+                if (it == idx.end()) {
+                    const auto cand_t1 = std::chrono::steady_clock::now();
+                    result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                    result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                    return true;
+                }
                 std::set<unsigned long long> intersected;
                 std::set_intersection(ids.begin(), ids.end(),
                                       it->second.begin(), it->second.end(),
                                       std::inserter(intersected, intersected.begin()));
                 ids = std::move(intersected);
-                if (ids.empty()) return {};
+                if (ids.empty()) {
+                    const auto cand_t1 = std::chrono::steady_clock::now();
+                    result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                    result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                    return true;
+                }
             }
         } else {
             for (const auto& tok : tokens) {
@@ -606,52 +742,191 @@ std::vector<LogRecord> search_logs_tsv(const std::string& log_path,
                     ids.insert(it->second.begin(), it->second.end());
                 }
             }
-            if (ids.empty()) return {};
+            if (ids.empty()) {
+                const auto cand_t1 = std::chrono::steady_clock::now();
+                result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+                result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+                return true;
+            }
         }
-    } else if (!norm.term.empty()) {
-        return {};
     }
 
-    std::ifstream in(log_path);
+    const auto cand_t1 = std::chrono::steady_clock::now();
+    result.candidate_ms = std::chrono::duration<double, std::milli>(cand_t1 - cand_t0).count();
+    result.candidate_count = use_id_set ? ids.size() : 0;
+
+    if (cp.log_offset == 0 || cp.indexed_records == 0) {
+        result.latency_ms = std::chrono::duration<double, std::milli>(cand_t1 - total_t0).count();
+        return true;
+    }
+
+    const auto fetch_t0 = std::chrono::steady_clock::now();
+    std::ifstream in(log_path, std::ios::binary);
     if (!in) {
         error = "cannot open log file";
-        return {};
+        return false;
     }
 
     std::vector<LogRecord> matched;
     std::string line;
     LogRecord r;
-    while (std::getline(in, line)) {
+    while (in && !in.eof()) {
+        const std::streampos pos = in.tellg();
+        if (pos == std::streampos(-1) || pos < 0 ||
+            static_cast<std::uint64_t>(pos) >= cp.log_offset) {
+            break;
+        }
+        if (!std::getline(in, line)) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
         if (!parse_record(line, r)) continue;
         if (use_id_set && ids.find(r.id) == ids.end()) continue;
-        if (!norm.severity.empty() && normalize_severity(r.severity) != norm.severity) continue;
+
+        enrich_tsv_record(r);
+
+        if (!norm.severity.empty() && r.severity != norm.severity) continue;
         if (!filter_dataset.empty()) {
-            const auto slash = r.source.find('/');
-            std::string rec_ds = (slash == std::string::npos) ? r.source : r.source.substr(0, slash);
-            std::string rec_comp = (slash == std::string::npos) ? std::string() : r.source.substr(slash + 1);
-            if (lower(rec_ds) != lower(filter_dataset)) continue;
-            if (!filter_component.empty() && lower(rec_comp) != lower(filter_component)) continue;
+            if (lower(r.source_dataset) != lower(filter_dataset)) continue;
+            if (!filter_component.empty() && lower(r.component) != lower(filter_component)) continue;
         } else if (!filter_component.empty()) {
-            const auto slash = r.source.find('/');
-            std::string rec_comp = (slash == std::string::npos) ? std::string() : r.source.substr(slash + 1);
-            if (lower(rec_comp) != lower(filter_component)) continue;
+            if (lower(r.component) != lower(filter_component)) continue;
         }
         if (norm.from_ts > 0 && (r.timestamp == 0 || r.timestamp < norm.from_ts)) continue;
         if (norm.to_ts < INT64_MAX && r.timestamp > norm.to_ts && !(norm.from_ts == 0 && r.timestamp == 0)) continue;
-        matched.push_back(r);
+
+        matched.push_back(std::move(r));
     }
 
     std::sort(matched.begin(), matched.end(), [](const LogRecord& a, const LogRecord& b) {
         return a.id < b.id;
     });
 
+    result.total_matches = matched.size();
+    if (!use_id_set) {
+        result.candidate_count = result.total_matches;
+    }
+
     const std::size_t off = static_cast<std::size_t>(norm.offset);
-    if (off >= matched.size()) return {};
-    const std::size_t end = (norm.limit > 0)
-        ? std::min(matched.size(), off + static_cast<std::size_t>(norm.limit))
-        : matched.size();
-    return std::vector<LogRecord>(matched.begin() + static_cast<std::ptrdiff_t>(off),
-                                  matched.begin() + static_cast<std::ptrdiff_t>(end));
+    if (off < matched.size()) {
+        const std::size_t end = (norm.limit > 0)
+            ? std::min(matched.size(), off + static_cast<std::size_t>(norm.limit))
+            : matched.size();
+        result.records.reserve(end - off);
+        for (std::size_t i = off; i < end; ++i) {
+            result.records.push_back(std::move(matched[i]));
+        }
+    }
+
+    const auto fetch_t1 = std::chrono::steady_clock::now();
+    result.fetch_ms = std::chrono::duration<double, std::milli>(fetch_t1 - fetch_t0).count();
+    result.latency_ms = std::chrono::duration<double, std::milli>(fetch_t1 - total_t0).count();
+    return true;
+}
+
+std::vector<LogRecord> search_logs_tsv(const std::string& log_path,
+                                       const std::string& index_path,
+                                       const Query& query,
+                                       std::string& error) {
+    QueryResult res;
+    if (!search_logs_tsv(log_path, index_path, query, res, error)) {
+        return {};
+    }
+    return std::move(res.records);
+}
+
+bool check_health_tsv(const std::string& log_path,
+                      const std::string& index_path,
+                      HealthStatus& out) {
+    out = HealthStatus{};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::error_code ec;
+    const bool has_log = std::filesystem::exists(log_path, ec) && !ec;
+    const bool has_idx = std::filesystem::exists(index_path, ec) && !ec;
+    if (!has_log || !has_idx) {
+        out.error = !has_log
+            ? ("producer log file does not exist: " + log_path)
+            : ("inverted index file does not exist: " + index_path);
+        const auto t1 = std::chrono::steady_clock::now();
+        out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return false;
+    }
+
+    IndexCheckpoint cp;
+    if (!validate_tsv_index_state(log_path, index_path, cp, out.error)) {
+        const auto t1 = std::chrono::steady_clock::now();
+        out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return false;
+    }
+
+    out.index_populated = (cp.indexed_records > 0);
+    if (!out.index_populated) {
+        out.error = "producer inverted index is empty; run ingestion and indexing first";
+    }
+    out.ok = out.index_populated;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out.check_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out.ok;
+}
+
+bool list_sources_tsv(const std::string& log_path,
+                      const std::string& index_path,
+                      std::vector<std::string>& out_sources,
+                      std::string& error) {
+    out_sources.clear();
+    error.clear();
+
+    std::error_code ec;
+    const bool has_log = std::filesystem::exists(log_path, ec) && !ec;
+    const bool has_idx = std::filesystem::exists(index_path, ec) && !ec;
+    if (!has_idx) {
+        if (!has_log) {
+            return true;
+        }
+        // Log exists without index yet: do not expose unindexed source names.
+        return true;
+    }
+
+    IndexCheckpoint cp;
+    if (!validate_tsv_index_state(log_path, index_path, cp, error)) {
+        return false;
+    }
+
+    if (cp.log_offset == 0 || cp.indexed_records == 0) {
+        return true;
+    }
+
+    std::ifstream in(log_path, std::ios::binary);
+    if (!in) {
+        error = "cannot open log file: " + log_path;
+        return false;
+    }
+
+    std::set<std::string> unique_sources;
+    std::string line;
+    LogRecord r;
+    while (in && !in.eof()) {
+        const std::streampos pos = in.tellg();
+        if (pos == std::streampos(-1) || pos < 0 ||
+            static_cast<std::uint64_t>(pos) >= cp.log_offset) {
+            break;
+        }
+        if (!std::getline(in, line)) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (!parse_record(line, r)) continue;
+
+        std::string ds;
+        std::string comp;
+        split_tsv_source(r.source, ds, comp);
+        if (!ds.empty()) {
+            unique_sources.insert(std::move(ds));
+        }
+    }
+
+    out_sources.assign(unique_sources.begin(), unique_sources.end());
+    return true;
 }
 
 } // namespace ls

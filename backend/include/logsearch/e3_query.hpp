@@ -53,9 +53,27 @@ bool search_logs(const Query& query,
 std::vector<LogRecord> search_logs(const Query& query, std::string& error);
 
 /// Explicit offline TSV search mode (kept strictly separate from normal Supabase search).
+bool search_logs_tsv(const std::string& log_path,
+                     const std::string& index_path,
+                     const Query& query,
+                     QueryResult& result,
+                     std::string& error);
+
+/// Convenience wrapper returning only the matched records from local TSV + E2 index.
 std::vector<LogRecord> search_logs_tsv(const std::string& log_path,
                                        const std::string& index_path,
                                        const Query& query,
                                        std::string& error);
+
+/// Verifies local E1 log TSV and E2 index/checkpoint integrity and readiness.
+bool check_health_tsv(const std::string& log_path,
+                      const std::string& index_path,
+                      HealthStatus& out);
+
+/// Lists distinct source_dataset values present in the indexed portion of the local TSV log.
+bool list_sources_tsv(const std::string& log_path,
+                      const std::string& index_path,
+                      std::vector<std::string>& out_sources,
+                      std::string& error);
 
 } // namespace ls

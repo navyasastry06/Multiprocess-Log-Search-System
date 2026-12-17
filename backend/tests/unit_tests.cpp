@@ -1958,6 +1958,593 @@ static void test_e3_e4_offline_validation_and_http() {
     }
     std::cout << "  [PASS] Explicit offline search_logs_tsv mode verified\n";
 
+    // 5b. Phase 1 Producer-Scoped E3 TSV/Index Search Foundation Tests (Isolated Temp Fixtures)
+    {
+        const std::string log = "temp_phase1_e3_tsv.log";
+        const std::string idx = "temp_phase1_e3_tsv.idx";
+        clean_test_files(log, idx);
+
+        std::string err;
+        // Missing index / log fails safely
+        {
+            Query q;
+            q.term = "disk";
+            QueryResult res;
+            TEST_CHECK(!search_logs_tsv(log, idx, q, res, err));
+            TEST_CHECK(!err.empty() && res.records.empty());
+
+            HealthStatus hs;
+            TEST_CHECK(!check_health_tsv(log, idx, hs));
+            TEST_CHECK(!hs.ok && !hs.index_populated && !hs.error.empty());
+
+            std::vector<std::string> srcs;
+            TEST_CHECK(list_sources_tsv(log, idx, srcs, err));
+            TEST_CHECK(srcs.empty());
+        }
+
+        // Empty log indexed cleanly
+        {
+            std::ofstream out(log, std::ios::binary);
+        }
+        TEST_CHECK(build_index(log, idx, err));
+        {
+            HealthStatus hs;
+            TEST_CHECK(!check_health_tsv(log, idx, hs));
+            TEST_CHECK(!hs.ok && !hs.index_populated && !hs.error.empty());
+
+            std::vector<std::string> srcs;
+            TEST_CHECK(list_sources_tsv(log, idx, srcs, err) && err.empty());
+            TEST_CHECK(srcs.empty());
+
+            Query q;
+            q.term = "anything";
+            QueryResult res;
+            TEST_CHECK(search_logs_tsv(log, idx, q, res, err) && err.empty());
+            TEST_CHECK(res.total_matches == 0 && res.records.empty());
+        }
+
+        // Produce 10 isolated producer records and index via E2
+        {
+            for (int i = 1; i <= 10; ++i) {
+                LogRecord rec;
+                rec.id = static_cast<std::uint64_t>(100000000ULL + i);
+                rec.timestamp = 1700000000 + i * 10;
+                if (i == 1 || i == 2) {
+                    rec.severity = "ERROR";
+                    rec.source = "ProducerAlpha/Ingest";
+                    rec.message = "unique_alpha_event disk timeout #" + std::to_string(i);
+                } else if (i == 3 || i == 4) {
+                    rec.severity = "WARNING";
+                    rec.source = "ProducerBeta/Router";
+                    rec.message = "packet retry warning #" + std::to_string(i);
+                } else {
+                    rec.severity = "INFO";
+                    rec.source = "ProducerAlpha/Worker";
+                    rec.message = "heartbeat batch ok #" + std::to_string(i);
+                }
+                TEST_CHECK(append_record(log, rec, err));
+            }
+        }
+        // Before E2 indexing: unindexed producer records are NOT searchable or listed
+        {
+            Query q_pre;
+            q_pre.term = "unique_alpha_event";
+            QueryResult r_pre;
+            TEST_CHECK(search_logs_tsv(log, idx, q_pre, r_pre, err) && err.empty());
+            TEST_CHECK(r_pre.total_matches == 0 && r_pre.records.empty());
+
+            Query q_filt_pre;
+            q_filt_pre.source = "ProducerAlpha";
+            QueryResult r_filt_pre;
+            TEST_CHECK(search_logs_tsv(log, idx, q_filt_pre, r_filt_pre, err) && err.empty());
+            TEST_CHECK(r_filt_pre.total_matches == 0 && r_filt_pre.records.empty());
+
+            std::vector<std::string> srcs_pre;
+            TEST_CHECK(list_sources_tsv(log, idx, srcs_pre, err));
+            TEST_CHECK(srcs_pre.empty());
+        }
+
+        TEST_CHECK(update_index(log, idx, err) && err.empty());
+
+        // Health & sources reflect indexed producer dataset only
+        {
+            HealthStatus hs;
+            TEST_CHECK(check_health_tsv(log, idx, hs));
+            TEST_CHECK(hs.ok && !hs.db_connected && hs.index_populated && hs.error.empty());
+
+            std::vector<std::string> srcs;
+            TEST_CHECK(list_sources_tsv(log, idx, srcs, err) && err.empty());
+            TEST_CHECK(srcs.size() == 2 && srcs[0] == "ProducerAlpha" && srcs[1] == "ProducerBeta");
+        }
+
+        // Indexed searches: AND/OR, filters, totals, candidates, pagination, missing terms
+        {
+            Query q_uniq;
+            q_uniq.term = "unique_alpha_event";
+            QueryResult r_uniq;
+            TEST_CHECK(search_logs_tsv(log, idx, q_uniq, r_uniq, err) && err.empty());
+            TEST_CHECK(r_uniq.total_matches == 2 && r_uniq.candidate_count == 2);
+            TEST_CHECK(r_uniq.records.size() == 2);
+            TEST_CHECK(r_uniq.records[0].record_id == "100000001");
+            TEST_CHECK(r_uniq.records[0].source_dataset == "ProducerAlpha");
+            TEST_CHECK(r_uniq.records[0].component == "Ingest");
+            TEST_CHECK(r_uniq.records[0].severity == "ERROR");
+            TEST_CHECK(r_uniq.records[0].timestamp_is_complete);
+
+            Query q_or;
+            q_or.term = "unique_alpha_event packet";
+            q_or.mode = MatchMode::OR;
+            q_or.limit = 2;
+            q_or.offset = 1;
+            QueryResult r_or;
+            TEST_CHECK(search_logs_tsv(log, idx, q_or, r_or, err) && err.empty());
+            TEST_CHECK(r_or.total_matches == 4 && r_or.candidate_count == 4);
+            TEST_CHECK(r_or.records.size() == 2);
+            TEST_CHECK(r_or.records[0].id == 100000002 && r_or.records[1].id == 100000003);
+
+            // Filter-only search + severity normalization (WARNING -> WARN) + component
+            Query q_f;
+            q_f.severity = "WARN";
+            q_f.source = "ProducerBeta";
+            q_f.component = "Router";
+            q_f.from_ts = 1700000030;
+            q_f.to_ts = 1700000040;
+            QueryResult r_f;
+            TEST_CHECK(search_logs_tsv(log, idx, q_f, r_f, err) && err.empty());
+            TEST_CHECK(r_f.total_matches == 2 && r_f.records.size() == 2);
+            TEST_CHECK(r_f.records[0].severity == "WARN" && r_f.records[0].severity_raw == "WARNING");
+
+            // Missing search term returns 0 matches cleanly
+            Query q_miss;
+            q_miss.term = "never_produced_unique_phrase_999";
+            QueryResult r_miss;
+            TEST_CHECK(search_logs_tsv(log, idx, q_miss, r_miss, err) && err.empty());
+            TEST_CHECK(r_miss.total_matches == 0 && r_miss.candidate_count == 0 && r_miss.records.empty());
+
+            // Invalid filter validation returns false safely
+            Query q_bad;
+            q_bad.from_ts = 200;
+            q_bad.to_ts = 100;
+            QueryResult r_bad;
+            TEST_CHECK(!search_logs_tsv(log, idx, q_bad, r_bad, err));
+            TEST_CHECK(!err.empty());
+        }
+
+        // Append unindexed records after indexing: must NOT appear in keyword, filter-only, or source list
+        {
+            LogRecord unidx_rec(200000001ULL, 1700000999, "ERROR", "UnindexedSrc/Stage",
+                                "unindexed_only_token_xyz error spike");
+            TEST_CHECK(append_record(log, unidx_rec, err));
+
+            Query q_unidx;
+            q_unidx.term = "unindexed_only_token_xyz";
+            QueryResult r_unidx;
+            TEST_CHECK(search_logs_tsv(log, idx, q_unidx, r_unidx, err) && err.empty());
+            TEST_CHECK(r_unidx.total_matches == 0 && r_unidx.records.empty());
+
+            Query q_filt_unidx;
+            q_filt_unidx.severity = "ERROR";
+            QueryResult r_filt_unidx;
+            TEST_CHECK(search_logs_tsv(log, idx, q_filt_unidx, r_filt_unidx, err) && err.empty());
+            TEST_CHECK(r_filt_unidx.total_matches == 2 && r_filt_unidx.records.size() == 2);
+
+            std::vector<std::string> srcs_still;
+            TEST_CHECK(list_sources_tsv(log, idx, srcs_still, err) && err.empty());
+            TEST_CHECK(srcs_still.size() == 2);
+
+            // After incremental E2 update, the new record and source become searchable
+            TEST_CHECK(update_index(log, idx, err) && err.empty());
+            TEST_CHECK(search_logs_tsv(log, idx, q_unidx, r_unidx, err) && err.empty());
+            TEST_CHECK(r_unidx.total_matches == 1 && r_unidx.records.size() == 1);
+            TEST_CHECK(r_unidx.records[0].id == 200000001ULL);
+
+            TEST_CHECK(list_sources_tsv(log, idx, srcs_still, err) && err.empty());
+            TEST_CHECK(srcs_still.size() == 3 && srcs_still[2] == "UnindexedSrc");
+        }
+
+        // Corrupt / inconsistent index and checkpoint fail safely
+        {
+            {
+                std::ofstream corrupt_idx(idx, std::ios::binary | std::ios::app);
+                corrupt_idx << "tampered\t999\n";
+            }
+            Query q_chk;
+            q_chk.term = "unique_alpha_event";
+            QueryResult r_chk;
+            TEST_CHECK(!search_logs_tsv(log, idx, q_chk, r_chk, err));
+            TEST_CHECK(!err.empty() && r_chk.records.empty());
+
+            HealthStatus hs_bad;
+            TEST_CHECK(!check_health_tsv(log, idx, hs_bad));
+            TEST_CHECK(!hs_bad.ok && !hs_bad.error.empty());
+
+            std::vector<std::string> srcs_bad;
+            TEST_CHECK(!list_sources_tsv(log, idx, srcs_bad, err));
+            TEST_CHECK(!err.empty());
+
+            // Missing checkpoint fails safely too
+            std::remove(get_checkpoint_path(idx).c_str());
+            TEST_CHECK(!search_logs_tsv(log, idx, q_chk, r_chk, err));
+            TEST_CHECK(!err.empty());
+        }
+
+        clean_test_files(log, idx);
+    }
+    std::cout << "  [PASS] Phase 1 producer-scoped E3 TSV search, health, sources & integrity verified\n";
+
+    // 5b. Phase 2 producer-scoped E4 HTTP + E3 TSV integration, security & integrity tests
+    {
+        const std::string p2_dir = "temp_phase2_e4_dir";
+        const std::string p2_log = p2_dir + "/custom_logs.tsv";
+        const std::string p2_idx = p2_dir + "/custom_index.tsv";
+        std::error_code dir_ec;
+        std::filesystem::remove_all(p2_dir, dir_ec);
+        std::filesystem::create_directories(p2_dir, dir_ec);
+
+        SecurityManager p2_sec;
+        AdminAuthConfig p2_cfg;
+        p2_cfg.configured = true;
+        p2_cfg.username = "phase2_admin";
+        std::string p2_hash_err;
+        TEST_CHECK(hash_password_pbkdf2("Phase2Admin#2026", p2_cfg.password_hash, p2_hash_err, 10000));
+        p2_cfg.session_ttl_seconds = 1800;
+        p2_sec.set_admin_config(p2_cfg);
+        p2_sec.set_local_log_and_index_paths(p2_log, p2_idx);
+        p2_sec.set_producer_tsv_mode(true);
+        TEST_CHECK(p2_sec.producer_tsv_mode());
+        TEST_CHECK(p2_sec.local_log_path() == p2_log);
+        TEST_CHECK(p2_sec.local_index_path() == p2_idx);
+
+        // Authenticate admin and extract session cookie + CSRF token
+        const std::string login_body = "{\"username\":\"phase2_admin\",\"password\":\"Phase2Admin#2026\"}";
+        const HttpResponse r_login = handle_http_request(
+            "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+            "Content-Type: application/json\r\nContent-Length: " + std::to_string(login_body.size()) +
+            "\r\n\r\n" + login_body,
+            nullptr, &p2_sec, "10.20.0.1");
+        TEST_CHECK(r_login.status == 200);
+        const std::string ck_pref = "logsearch_admin_session=";
+        const auto ck_pos = r_login.set_cookie.find(ck_pref);
+        TEST_CHECK(ck_pos != std::string::npos);
+        const auto ck_end = r_login.set_cookie.find(';', ck_pos + ck_pref.size());
+        const std::string admin_tok = r_login.set_cookie.substr(
+            ck_pos + ck_pref.size(), ck_end - (ck_pos + ck_pref.size()));
+        const std::string csrf_key = "\"csrf_token\":\"";
+        const auto cs_pos = r_login.body.find(csrf_key);
+        TEST_CHECK(cs_pos != std::string::npos);
+        const auto cs_end = r_login.body.find('"', cs_pos + csrf_key.size());
+        const std::string admin_csrf = r_login.body.substr(
+            cs_pos + csrf_key.size(), cs_end - (cs_pos + csrf_key.size()));
+
+        const std::string auth_headers =
+            "Host: localhost\r\nOrigin: http://localhost:3000\r\nCookie: logsearch_admin_session=" + admin_tok + "\r\n";
+        const std::string auth_post_headers =
+            auth_headers + "X-CSRF-Token: " + admin_csrf + "\r\nContent-Type: application/json\r\n";
+
+        // 1. Before any E1/E2 data: public health=503, public/admin sources=[], search returns 0
+        {
+            const HttpResponse r_pub_h = handle_http_request(
+                "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_h.status == 503);
+            TEST_CHECK(r_pub_h.body.find("\"search_ready\":false") != std::string::npos);
+
+            const HttpResponse r_pub_s = handle_http_request(
+                "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_s.status == 200 && r_pub_s.body == "{\"sources\":[]}");
+
+            const HttpResponse r_pub_q = handle_http_request(
+                "GET /api/public/search?q=database HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_q.status == 200);
+            TEST_CHECK(r_pub_q.body.find("\"total_matches\":0") != std::string::npos);
+
+            // Invalid filter still yields 400 even before first index
+            const HttpResponse r_bad_q = handle_http_request(
+                "GET /api/public/search?q=x&severity=BOGUS HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_bad_q.status == 400);
+        }
+
+        // 2. Unauthorized / missing-CSRF admin protection preserved in producer TSV mode
+        {
+            const HttpResponse r_no_auth = handle_http_request(
+                "GET /api/admin/search?q=test HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.3");
+            TEST_CHECK(r_no_auth.status == 401);
+
+            const std::string prod_body = "{\"count\":5,\"producer_id\":1}";
+            const HttpResponse r_no_csrf = handle_http_request(
+                "POST /api/admin/e1/produce HTTP/1.1\r\n" + auth_headers +
+                "Content-Type: application/json\r\nContent-Length: " + std::to_string(prod_body.size()) +
+                "\r\n\r\n" + prod_body,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_no_csrf.status == 403);
+        }
+
+        // 3. E1 produce into custom TSV path WITHOUT E2 indexing yet -> still invisible to public & admin search
+        {
+            const std::string prod_body = "{\"count\":10,\"producer_id\":3}";
+            const HttpResponse r_prod = handle_http_request(
+                "POST /api/admin/e1/produce HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(prod_body.size()) + "\r\n\r\n" + prod_body,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_prod.status == 200);
+            TEST_CHECK(std::filesystem::exists(p2_log, dir_ec));
+
+            // Append a distinct producer record with unique token + secret value before E2 runs
+            std::string app_err;
+            LogRecord r1;
+            r1.id = 91001;
+            r1.record_id = "p2-rec-1";
+            r1.timestamp = 1700001000;
+            r1.timestamp_is_complete = true;
+            r1.severity = "ERROR";
+            r1.severity_raw = "ERROR";
+            r1.source = "ProducerCustomOne/svc";
+            r1.component = "auth";
+            r1.message = "phase2_unique_alpha password=SecretValue999";
+            r1.event_id = "EVT-P2-1";
+            TEST_CHECK(append_record(p2_log, r1, app_err));
+
+            const HttpResponse r_pre_pub = handle_http_request(
+                "GET /api/public/search?q=phase2_unique_alpha HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pre_pub.status == 200);
+            TEST_CHECK(r_pre_pub.body.find("\"total_matches\":0") != std::string::npos);
+
+            const HttpResponse r_pre_adm = handle_http_request(
+                "GET /api/admin/search?q=phase2_unique_alpha HTTP/1.1\r\n" + auth_headers + "\r\n",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_pre_adm.status == 200);
+            TEST_CHECK(r_pre_adm.body.find("\"total_matches\":0") != std::string::npos);
+
+            const HttpResponse r_pre_srcs = handle_http_request(
+                "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pre_srcs.status == 200 && r_pre_srcs.body == "{\"sources\":[]}");
+        }
+
+        // 4. E2 index via HTTP -> health=200 (backend=local_tsv), sources populated, public & admin see indexed records
+        {
+            const std::string idx_body = "{\"mode\":\"build\"}";
+            const HttpResponse r_idx = handle_http_request(
+                "POST /api/admin/e2/index HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(idx_body.size()) + "\r\n\r\n" + idx_body,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_idx.status == 200);
+            TEST_CHECK(r_idx.body.find("\"checkpoint_valid\":true") != std::string::npos);
+
+            const HttpResponse r_pub_h = handle_http_request(
+                "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_h.status == 200);
+            TEST_CHECK(r_pub_h.body.find("\"search_ready\":true") != std::string::npos);
+
+            const HttpResponse r_adm_h = handle_http_request(
+                "GET /api/admin/health HTTP/1.1\r\n" + auth_headers + "\r\n", nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_h.status == 200);
+            TEST_CHECK(r_adm_h.body.find("\"backend\":\"local_tsv\"") != std::string::npos);
+            TEST_CHECK(r_adm_h.body.find("\"index_populated\":true") != std::string::npos);
+
+            const HttpResponse r_adm_st = handle_http_request(
+                "GET /api/admin/engine/status HTTP/1.1\r\n" + auth_headers + "\r\n", nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_st.status == 200);
+            TEST_CHECK(r_adm_st.body.find("\"e3_ready\":true") != std::string::npos);
+            TEST_CHECK(r_adm_st.body.find("\"checkpoint_valid\":true") != std::string::npos);
+
+            const HttpResponse r_pub_s = handle_http_request(
+                "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_s.status == 200);
+            TEST_CHECK(r_pub_s.body.find("ProducerCustomOne") != std::string::npos);
+            TEST_CHECK(r_pub_s.body.find("Hadoop") == std::string::npos);
+
+            // Public search finds indexed record AND redacts secret
+            const HttpResponse r_pub_hit = handle_http_request(
+                "GET /api/public/search?q=phase2_unique_alpha HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_hit.status == 200);
+            TEST_CHECK(r_pub_hit.body.find("\"total_matches\":1") != std::string::npos);
+            TEST_CHECK(r_pub_hit.body.find("SecretValue999") == std::string::npos);
+            TEST_CHECK(r_pub_hit.body.find("[REDACTED]") != std::string::npos);
+
+            // Public query secret probing is suppressed
+            const HttpResponse r_pub_sec_probe = handle_http_request(
+                "GET /api/public/search?q=password%3DSecretValue999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_sec_probe.status == 200);
+            TEST_CHECK(r_pub_sec_probe.body.find("\"total_matches\":0") != std::string::npos);
+
+            // Admin search sees the same indexed record unredacted
+            const HttpResponse r_adm_hit = handle_http_request(
+                "GET /api/admin/search?q=phase2_unique_alpha HTTP/1.1\r\n" + auth_headers + "\r\n",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_hit.status == 200);
+            TEST_CHECK(r_adm_hit.body.find("\"total_matches\":1") != std::string::npos);
+            TEST_CHECK(r_adm_hit.body.find("SecretValue999") != std::string::npos);
+
+            // Unproduced term returns 0 matches (never Supabase rows)
+            const HttpResponse r_pub_miss = handle_http_request(
+                "GET /api/public/search?q=never_produced_unique_msg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_miss.status == 200);
+            TEST_CHECK(r_pub_miss.body.find("\"total_matches\":0") != std::string::npos);
+        }
+
+        // 5. Newly appended unindexed record remains invisible until next E2 update
+        {
+            std::string app_err;
+            LogRecord r_unidx;
+            r_unidx.id = 91002;
+            r_unidx.record_id = "p2-rec-2";
+            r_unidx.timestamp = 1700002000;
+            r_unidx.timestamp_is_complete = true;
+            r_unidx.severity = "WARN";
+            r_unidx.severity_raw = "WARN";
+            r_unidx.source = "ProducerUnindexedTwo/api";
+            r_unidx.component = "api";
+            r_unidx.message = "phase2_unindexed_trailing_token";
+            r_unidx.event_id = "EVT-P2-2";
+            TEST_CHECK(append_record(p2_log, r_unidx, app_err));
+
+            const HttpResponse r_pub_unidx = handle_http_request(
+                "GET /api/public/search?q=phase2_unindexed_trailing_token HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_unidx.status == 200);
+            TEST_CHECK(r_pub_unidx.body.find("\"total_matches\":0") != std::string::npos);
+
+            const HttpResponse r_adm_unidx = handle_http_request(
+                "GET /api/admin/search?q=phase2_unindexed_trailing_token HTTP/1.1\r\n" + auth_headers + "\r\n",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_unidx.status == 200);
+            TEST_CHECK(r_adm_unidx.body.find("\"total_matches\":0") != std::string::npos);
+
+            // E5 recover indexes/repairs the dataset cleanly and makes trailing record visible
+            const HttpResponse r_rec = handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: 2\r\n\r\n{}",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_rec.status == 200);
+
+            const HttpResponse r_pub_now = handle_http_request(
+                "GET /api/public/search?q=phase2_unindexed_trailing_token HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_now.status == 200);
+            TEST_CHECK(r_pub_now.body.find("\"total_matches\":1") != std::string::npos);
+        }
+
+        // 6. Public rate limiting still enforced in producer TSV mode
+        {
+            bool got_429 = false;
+            for (int i = 0; i < 65; ++i) {
+                const HttpResponse r_rl = handle_http_request(
+                    "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    nullptr, &p2_sec, "10.20.0.99");
+                if (r_rl.status == 429) {
+                    got_429 = true;
+                    break;
+                }
+            }
+            TEST_CHECK(got_429);
+        }
+
+        // 7. Corrupt / inconsistent index returns safe 500 on search & 503 on health/sources
+        {
+            std::ofstream corrupt_idx(p2_idx, std::ios::binary | std::ios::app);
+            corrupt_idx << "corrupt\t12345\n";
+            corrupt_idx.close();
+
+            const HttpResponse r_pub_bad = handle_http_request(
+                "GET /api/public/search?q=phase2_unique_alpha HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_bad.status == 500);
+            TEST_CHECK(r_pub_bad.body.find("search service is temporarily unavailable") != std::string::npos);
+
+            const HttpResponse r_adm_bad = handle_http_request(
+                "GET /api/admin/search?q=phase2_unique_alpha HTTP/1.1\r\n" + auth_headers + "\r\n",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_bad.status == 500);
+
+            const HttpResponse r_pub_h_bad = handle_http_request(
+                "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_h_bad.status == 503);
+
+            const HttpResponse r_pub_s_bad = handle_http_request(
+                "GET /api/public/sources HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_s_bad.status == 503);
+
+            const HttpResponse r_adm_s_bad = handle_http_request(
+                "GET /api/admin/sources HTTP/1.1\r\n" + auth_headers + "\r\n", nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_adm_s_bad.status == 503);
+        }
+
+        // 8. Phase 5: E5 protected reset, configurable multi-producer E1 HTTP & E5 stats
+        {
+            // Public/unauth and missing-CSRF reset must be rejected
+            const std::string rst_body = "{\"confirm\":\"RESET\"}";
+            const HttpResponse r_rst_unauth = handle_http_request(
+                "POST /api/admin/e5/reset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(rst_body.size()) + "\r\n\r\n" + rst_body,
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_rst_unauth.status == 401);
+
+            const HttpResponse r_rst_nocsrf = handle_http_request(
+                "POST /api/admin/e5/reset HTTP/1.1\r\n" + auth_headers +
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(rst_body.size()) + "\r\n\r\n" + rst_body,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_rst_nocsrf.status == 403);
+
+            const HttpResponse r_rst_noconf = handle_http_request(
+                "POST /api/admin/e5/reset HTTP/1.1\r\n" + auth_post_headers + "Content-Length: 2\r\n\r\n{}",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_rst_noconf.status == 400);
+
+            const HttpResponse r_rst_ok = handle_http_request(
+                "POST /api/admin/e5/reset HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(rst_body.size()) + "\r\n\r\n" + rst_body,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_rst_ok.status == 200);
+            TEST_CHECK(r_rst_ok.body.find("\"reset\":true") != std::string::npos);
+
+            const HttpResponse r_h_empty = handle_http_request(
+                "GET /api/public/health HTTP/1.1\r\nHost: localhost\r\n\r\n", nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_h_empty.status == 503);
+
+            // Invalid E1 batch input -> 400 Bad Request
+            const std::string bad_e1 = "{\"producer_count\":3,\"records_per_producer\":10,\"severity\":\"BAD_SEV\"}";
+            const HttpResponse r_bad_e1 = handle_http_request(
+                "POST /api/admin/e1/produce HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(bad_e1.size()) + "\r\n\r\n" + bad_e1,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_bad_e1.status == 400);
+
+            // Valid 3 x 10 batch produce -> still 0 matches before indexing -> visible after E2/E5
+            const std::string batch_e1 =
+                "{\"producer_count\":3,\"records_per_producer\":10,\"start_producer_id\":1,"
+                "\"severity\":\"ERROR\",\"source\":\"orders/api\",\"message\":\"phase5_custom_batch_alert\"}";
+            const HttpResponse r_e1_ok = handle_http_request(
+                "POST /api/admin/e1/produce HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(batch_e1.size()) + "\r\n\r\n" + batch_e1,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_e1_ok.status == 200);
+            TEST_CHECK(r_e1_ok.body.find("\"requested_records\":30") != std::string::npos);
+            TEST_CHECK(r_e1_ok.body.find("\"records_written\":30") != std::string::npos);
+            TEST_CHECK(r_e1_ok.body.find("\"producer_count\":3") != std::string::npos);
+
+            const HttpResponse r_pre = handle_http_request(
+                "GET /api/public/search?q=phase5_custom_batch_alert HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pre.status == 200 && r_pre.body.find("\"total_matches\":0") != std::string::npos);
+
+            const std::string idx_build = "{\"mode\":\"build\"}";
+            const HttpResponse r_idx_ok = handle_http_request(
+                "POST /api/admin/e2/index HTTP/1.1\r\n" + auth_post_headers +
+                "Content-Length: " + std::to_string(idx_build.size()) + "\r\n\r\n" + idx_build,
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_idx_ok.status == 200 && r_idx_ok.body.find("\"indexed_records\":30") != std::string::npos);
+
+            const HttpResponse r_pub_30 = handle_http_request(
+                "GET /api/public/search?q=phase5_custom_batch_alert&limit=100 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_30.status == 200 && r_pub_30.body.find("\"total_matches\":30") != std::string::npos);
+
+            const HttpResponse r_e5_stats = handle_http_request(
+                "POST /api/admin/e5/recover HTTP/1.1\r\n" + auth_post_headers + "Content-Length: 2\r\n\r\n{}",
+                nullptr, &p2_sec, "10.20.0.1");
+            TEST_CHECK(r_e5_stats.status == 200);
+            TEST_CHECK(r_e5_stats.body.find("\"surviving_records\":30") != std::string::npos);
+            TEST_CHECK(r_e5_stats.body.find("\"indexed_records\":30") != std::string::npos);
+            TEST_CHECK(r_e5_stats.body.find("\"checkpoint_valid\":true") != std::string::npos);
+
+            const HttpResponse r_pub_after_rec = handle_http_request(
+                "GET /api/public/search?q=phase5_custom_batch_alert&limit=100 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nullptr, &p2_sec, "10.20.0.2");
+            TEST_CHECK(r_pub_after_rec.status == 200 && r_pub_after_rec.body.find("\"total_matches\":30") != std::string::npos);
+        }
+
+        clean_test_files(p2_log, p2_idx);
+        std::filesystem::remove_all(p2_dir, dir_ec);
+    }
+    std::cout << "  [PASS] Phase 2 producer-scoped E4 HTTP + E3 TSV integration, security & integrity verified\n";
+
     // 6. E4 HTTP parsing, URL decoding, JSON escaping, and status codes
     {
         TEST_CHECK(json_escape("a\"b\\c\b\f\nd\re\t\x01\x1f") == "a\\\"b\\\\c\\b\\f\\nd\\re\\t\\u0001\\u001f");
@@ -3068,6 +3655,312 @@ int main(int argc, char** argv) {
     std::string notify_err;
     ok = notify_records_available(notify_err);
     TEST_CHECK(ok);
+
+    // 4b. Phase 3 E1: Configurable Concurrent Batch Producers (isolated temp files only)
+    {
+        const std::string p3_dir = "temp_phase3_e1_dir";
+        std::error_code ec;
+        std::filesystem::remove_all(p3_dir, ec);
+        std::filesystem::create_directories(p3_dir, ec);
+
+        // Case A: 1 producer x 10 records = 10 logs (default message/severity/source)
+        {
+            const std::string log_a = p3_dir + "/e1_1x10.tsv";
+            ProducerBatchConfig cfg;
+            cfg.producer_count = 1;
+            cfg.records_per_producer = 10;
+            ProducerBatchResult res;
+            std::string err;
+            TEST_CHECK(generate_records_batch(log_a, cfg, res, err) && err.empty());
+            TEST_CHECK(res.producer_count == 1);
+            TEST_CHECK(res.records_per_producer == 10);
+            TEST_CHECK(res.requested_records == 10);
+            TEST_CHECK(res.records_written == 10);
+            TEST_CHECK(res.producers.size() == 1);
+            TEST_CHECK(res.producers[0].producer_id == 1);
+            TEST_CHECK(res.producers[0].requested_records == 10);
+            TEST_CHECK(res.producers[0].records_written == 10);
+            TEST_CHECK(res.producers[0].ok);
+
+            std::ifstream in(log_a);
+            TEST_CHECK(in.is_open());
+            std::string line;
+            int rows = 0;
+            std::unordered_set<std::uint64_t> ids;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                LogRecord rec;
+                TEST_CHECK(parse_record(line, rec));
+                TEST_CHECK(rec.timestamp > 0);
+                TEST_CHECK(rec.source == "producer-1");
+                TEST_CHECK(ids.insert(rec.id).second);
+                ++rows;
+            }
+            TEST_CHECK(rows == 10);
+            TEST_CHECK(ids.size() == 10);
+        }
+
+        // Case B: 3 concurrent producers x 10 records each = 30 logs with distinct identities
+        {
+            const std::string log_b = p3_dir + "/e1_3x10.tsv";
+            ProducerBatchConfig cfg;
+            cfg.producer_count = 3;
+            cfg.records_per_producer = 10;
+            cfg.start_producer_id = 5;
+            ProducerBatchResult res;
+            std::string err;
+            TEST_CHECK(generate_records_batch(log_b, cfg, res, err) && err.empty());
+            TEST_CHECK(res.requested_records == 30);
+            TEST_CHECK(res.records_written == 30);
+            TEST_CHECK(res.producers.size() == 3);
+
+            std::ifstream in(log_b);
+            TEST_CHECK(in.is_open());
+            std::string line;
+            int rows = 0;
+            std::unordered_set<std::uint64_t> ids;
+            std::map<int, int> per_pid;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                LogRecord rec;
+                TEST_CHECK(parse_record(line, rec));
+                TEST_CHECK(ids.insert(rec.id).second);
+                const int pid = static_cast<int>(rec.id / 100000000ULL);
+                TEST_CHECK(rec.source == ("producer-" + std::to_string(pid)));
+                per_pid[pid]++;
+                ++rows;
+            }
+            TEST_CHECK(rows == 30);
+            TEST_CHECK(per_pid[5] == 10 && per_pid[6] == 10 && per_pid[7] == 10);
+        }
+
+        // Case C: Custom message, severity (normalized), source, TSV delimiter safety & sequential continuation
+        {
+            const std::string log_c = p3_dir + "/e1_custom.tsv";
+            ProducerBatchConfig cfg1;
+            cfg1.producer_count = 2;
+            cfg1.records_per_producer = 5;
+            cfg1.start_producer_id = 1;
+            cfg1.severity = "warning";
+            cfg1.source = "checkout-svc/api";
+            cfg1.message = "payment\ttimeout\non node-42";
+            ProducerBatchResult res1;
+            std::string err;
+            TEST_CHECK(generate_records_batch(log_c, cfg1, res1, err) && err.empty());
+            TEST_CHECK(res1.requested_records == 10 && res1.records_written == 10);
+
+            // Second sequential batch on same file with same start_producer_id avoids ID collisions
+            ProducerBatchConfig cfg2;
+            cfg2.producer_count = 1;
+            cfg2.records_per_producer = 4;
+            cfg2.start_producer_id = 1;
+            cfg2.severity = "CRITICAL";
+            cfg2.source = "checkout-svc/worker";
+            cfg2.message = "retry exhausted for unique_order_999";
+            ProducerBatchResult res2;
+            TEST_CHECK(generate_records_batch(log_c, cfg2, res2, err) && err.empty());
+            TEST_CHECK(res2.requested_records == 4 && res2.records_written == 4);
+
+            std::ifstream in(log_c);
+            TEST_CHECK(in.is_open());
+            std::string line;
+            int rows = 0;
+            int warn_count = 0;
+            int crit_count = 0;
+            std::unordered_set<std::uint64_t> ids;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                LogRecord rec;
+                TEST_CHECK(parse_record(line, rec));
+                TEST_CHECK(ids.insert(rec.id).second);
+                if (rec.severity == "WARN") {
+                    TEST_CHECK(rec.source == "checkout-svc/api");
+                    TEST_CHECK(rec.message == "payment timeout on node-42");
+                    ++warn_count;
+                } else if (rec.severity == "CRITICAL") {
+                    TEST_CHECK(rec.source == "checkout-svc/worker");
+                    TEST_CHECK(rec.message == "retry exhausted for unique_order_999");
+                    ++crit_count;
+                } else {
+                    TEST_CHECK(false);
+                }
+                ++rows;
+            }
+            TEST_CHECK(rows == 14 && warn_count == 10 && crit_count == 4 && ids.size() == 14);
+        }
+
+        // Case D: Validation & actual-write accounting on write failure
+        {
+            const std::string log_valid = p3_dir + "/e1_unused.tsv";
+            ProducerBatchConfig bad_cfg;
+            ProducerBatchResult bad_res;
+            std::string err;
+
+            bad_cfg.producer_count = 0;
+            TEST_CHECK(!generate_records_batch(log_valid, bad_cfg, bad_res, err) && !err.empty());
+
+            bad_cfg = ProducerBatchConfig{};
+            bad_cfg.severity = "NOT_A_SEVERITY";
+            TEST_CHECK(!generate_records_batch(log_valid, bad_cfg, bad_res, err) && !err.empty());
+
+            bad_cfg = ProducerBatchConfig{};
+            bad_cfg.message = "   \t\n  ";
+            TEST_CHECK(!generate_records_batch(log_valid, bad_cfg, bad_res, err) && !err.empty());
+
+            // Non-existent parent directory causes write failure; records_written must stay 0
+            ProducerBatchConfig fail_cfg;
+            fail_cfg.producer_count = 2;
+            fail_cfg.records_per_producer = 5;
+            ProducerBatchResult fail_res;
+            const std::string missing_dir_log = p3_dir + "/missing_subdir/fail.tsv";
+            TEST_CHECK(!generate_records_batch(missing_dir_log, fail_cfg, fail_res, err) && !err.empty());
+            TEST_CHECK(fail_res.requested_records == 10);
+            TEST_CHECK(fail_res.records_written == 0);
+        }
+
+        std::filesystem::remove_all(p3_dir, ec);
+        std::cout << "  [PASS] Phase 3 E1 configurable concurrent batch producers verified\n";
+    }
+
+    // 4c. Phase 4 E5: Recovery, Data Integrity & Dataset Lifecycle (isolated temp files only)
+    {
+        const std::string p4_dir = "temp_phase4_e5_dir";
+        std::error_code ec;
+        std::filesystem::remove_all(p4_dir, ec);
+        std::filesystem::create_directories(p4_dir, ec);
+
+        // 1. Recovery after normal E1 1x10 production + E3 search verification + field preservation
+        {
+            const std::string log_a = p4_dir + "/e5_1x10.tsv";
+            const std::string idx_a = p4_dir + "/e5_1x10.idx";
+            ProducerBatchConfig cfg;
+            cfg.producer_count = 1;
+            cfg.records_per_producer = 10;
+            cfg.start_producer_id = 4;
+            cfg.severity = "ERROR";
+            cfg.source = "auth-svc/login";
+            cfg.message = "phase4_single_producer_event";
+            ProducerBatchResult bres;
+            std::string err;
+            TEST_CHECK(generate_records_batch(log_a, cfg, bres, err) && err.empty());
+            TEST_CHECK(bres.records_written == 10);
+
+            RecoveryStats stats;
+            std::string report;
+            TEST_CHECK(recover_dataset(log_a, idx_a, stats, report));
+            TEST_CHECK(stats.log_existed && !stats.truncated_incomplete_tail);
+            TEST_CHECK(stats.surviving_records == 10 && stats.indexed_records == 10);
+            TEST_CHECK(stats.corrupt_lines_removed == 0 && stats.duplicate_records_removed == 0);
+            TEST_CHECK(stats.checkpoint_valid);
+            TEST_CHECK(report.find("recovered=10") != std::string::npos);
+            TEST_CHECK(report.find("indexed=10") != std::string::npos);
+
+            Query q;
+            q.term = "phase4_single_producer_event";
+            q.severity = "ERROR";
+            q.source = "auth-svc";
+            q.component = "login";
+            QueryResult qres;
+            TEST_CHECK(search_logs_tsv(log_a, idx_a, q, qres, err) && err.empty());
+            TEST_CHECK(qres.total_matches == 10 && qres.records.size() == 10);
+            TEST_CHECK(qres.records[0].id / 100000000ULL == 4);
+            TEST_CHECK(qres.records[0].timestamp > 0);
+            TEST_CHECK(qres.records[0].source == "auth-svc/login");
+            TEST_CHECK(qres.records[0].message == "phase4_single_producer_event");
+        }
+
+        // 2. Recovery after 3 concurrent producers (3x10=30), incomplete tail, corrupt lines & duplicates + idempotency
+        {
+            const std::string log_b = p4_dir + "/e5_concurrent.tsv";
+            const std::string idx_b = p4_dir + "/e5_concurrent.idx";
+            ProducerBatchConfig cfg;
+            cfg.producer_count = 3;
+            cfg.records_per_producer = 10;
+            cfg.start_producer_id = 10;
+            cfg.severity = "WARN";
+            cfg.message = "phase4_concurrent_surviving_token";
+            ProducerBatchResult bres;
+            std::string err;
+            TEST_CHECK(generate_records_batch(log_b, cfg, bres, err) && err.empty());
+            TEST_CHECK(bres.records_written == 30);
+
+            // Grab first line to inject a duplicate ID record, plus corrupt lines and incomplete tail
+            std::string first_line;
+            {
+                std::ifstream in(log_b);
+                TEST_CHECK(std::getline(in, first_line));
+            }
+            {
+                std::ofstream dirty(log_b, std::ios::binary | std::ios::app);
+                TEST_CHECK(dirty.is_open());
+                dirty << "corrupt_unparseable_row_no_tabs\n";
+                dirty << "not_a_number\t1700000000\tINFO\tsrc\tbad id\n";
+                dirty << first_line << "\n"; // duplicate record ID
+                dirty << "1000000999\t1700000123\tERROR\tproducer-10\tincomplete_no_newline";
+            }
+
+            RecoveryStats st1;
+            std::string rep1;
+            TEST_CHECK(recover_dataset(log_b, idx_b, st1, rep1));
+            TEST_CHECK(st1.log_existed && st1.truncated_incomplete_tail);
+            TEST_CHECK(st1.corrupt_lines_removed == 2);
+            TEST_CHECK(st1.duplicate_records_removed == 1);
+            TEST_CHECK(st1.surviving_records == 30 && st1.indexed_records == 30);
+            TEST_CHECK(st1.checkpoint_valid);
+
+            // E3 searches all 30 surviving records across all 3 producers
+            Query q_all;
+            q_all.term = "phase4_concurrent_surviving_token";
+            q_all.limit = 100;
+            QueryResult r_all;
+            TEST_CHECK(search_logs_tsv(log_b, idx_b, q_all, r_all, err) && err.empty());
+            TEST_CHECK(r_all.total_matches == 30 && r_all.records.size() == 30);
+
+            std::map<int, int> by_pid;
+            std::unordered_set<std::uint64_t> uniq_ids;
+            for (const auto& rec : r_all.records) {
+                TEST_CHECK(uniq_ids.insert(rec.id).second);
+                by_pid[static_cast<int>(rec.id / 100000000ULL)]++;
+            }
+            TEST_CHECK(by_pid[10] == 10 && by_pid[11] == 10 && by_pid[12] == 10);
+
+            // Incomplete tail token must NOT appear
+            Query q_tail;
+            q_tail.term = "incomplete_no_newline";
+            QueryResult r_tail;
+            TEST_CHECK(search_logs_tsv(log_b, idx_b, q_tail, r_tail, err) && err.empty());
+            TEST_CHECK(r_tail.total_matches == 0);
+
+            // Repeated recovery must be idempotent and never duplicate records
+            RecoveryStats st2;
+            std::string rep2;
+            TEST_CHECK(recover_dataset(log_b, idx_b, st2, rep2));
+            TEST_CHECK(!st2.truncated_incomplete_tail);
+            TEST_CHECK(st2.corrupt_lines_removed == 0 && st2.duplicate_records_removed == 0);
+            TEST_CHECK(st2.surviving_records == 30 && st2.indexed_records == 30);
+
+            // Dataset lifecycle reset_dataset clears ONLY supplied dataset files cleanly
+            const std::string unrelated = p4_dir + "/keep_me.txt";
+            {
+                std::ofstream keep(unrelated);
+                keep << "preserve\n";
+            }
+            std::string rst_err;
+            TEST_CHECK(!reset_dataset("", idx_b, rst_err) && !rst_err.empty());
+            TEST_CHECK(reset_dataset(log_b, idx_b, rst_err) && rst_err.empty());
+            TEST_CHECK(!std::filesystem::exists(log_b, ec));
+            TEST_CHECK(!std::filesystem::exists(idx_b, ec));
+            TEST_CHECK(!std::filesystem::exists(get_checkpoint_path(idx_b), ec));
+            TEST_CHECK(!std::filesystem::exists(get_lock_path(idx_b), ec));
+            TEST_CHECK(std::filesystem::exists(unrelated, ec));
+
+            HealthStatus hs_after_reset;
+            TEST_CHECK(!check_health_tsv(log_b, idx_b, hs_after_reset));
+        }
+
+        std::filesystem::remove_all(p4_dir, ec);
+        std::cout << "  [PASS] Phase 4 E5 recovery, integrity, E3 searchability & reset lifecycle verified\n";
+    }
 
     // 5. Phase 2.1 Test Suite: Strict Checkpoint Validation
     test_e2_checkpoint_validation_strict();

@@ -304,11 +304,13 @@ export async function logoutAdmin(csrfToken, options = {}) {
 // -----------------------------------------------------------------------------
 
 function normalizeAdminHealth(data, browserLatencyMs) {
+  const backend = data.backend || 'postgresql';
+  const isLocalTsv = backend === 'local_tsv';
   return {
-    ok: Boolean(data.status === 'ok' && data.db_connected && data.e3_ready),
+    ok: Boolean(data.status === 'ok' && data.e3_ready && (isLocalTsv || data.db_connected)),
     status: data.status || 'unknown',
     engine: data.engine || 'E4',
-    backend: data.backend || 'postgresql',
+    backend,
     e3Ready: Boolean(data.e3_ready),
     dbConnected: Boolean(data.db_connected),
     indexPopulated: Boolean(data.index_populated),
@@ -375,14 +377,26 @@ export async function fetchAdminEngineStatus(options = {}) {
   return { data, browserLatencyMs };
 }
 
-export async function triggerAdminE1Produce({ count = 100, producer_id = 1 } = {}, csrfToken, options = {}) {
+export async function triggerAdminE1Produce(config = {}, csrfToken, options = {}) {
   const base = getE4ApiBaseUrl();
+  const payload = {
+    producer_count: Number(config.producer_count ?? 1),
+    records_per_producer: Number(config.records_per_producer ?? config.count ?? 100),
+    start_producer_id: Number(config.start_producer_id ?? config.producer_id ?? 1)
+  };
+  const sev = typeof config.severity === 'string' ? config.severity.trim() : '';
+  const src = typeof config.source === 'string' ? config.source.trim() : '';
+  const msg = typeof config.message === 'string' ? config.message.trim() : '';
+  if (sev) payload.severity = sev;
+  if (src) payload.source = src;
+  if (msg) payload.message = msg;
+
   const { data } = await fetchJson(`${base}/api/admin/e1/produce`, {
     method: 'POST',
-    body: { count, producer_id },
+    body: payload,
     csrfToken,
     includeCredentials: true,
-    timeoutMs: options.timeoutMs ?? 15000,
+    timeoutMs: options.timeoutMs ?? 20000,
     signal: options.signal
   });
   return data;
@@ -406,6 +420,19 @@ export async function triggerAdminE5Recover(csrfToken, options = {}) {
   const { data } = await fetchJson(`${base}/api/admin/e5/recover`, {
     method: 'POST',
     body: {},
+    csrfToken,
+    includeCredentials: true,
+    timeoutMs: options.timeoutMs ?? 15000,
+    signal: options.signal
+  });
+  return data;
+}
+
+export async function triggerAdminE5Reset(csrfToken, options = {}) {
+  const base = getE4ApiBaseUrl();
+  const { data } = await fetchJson(`${base}/api/admin/e5/reset`, {
+    method: 'POST',
+    body: { confirm: 'RESET' },
     csrfToken,
     includeCredentials: true,
     timeoutMs: options.timeoutMs ?? 15000,

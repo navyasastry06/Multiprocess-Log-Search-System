@@ -94,6 +94,13 @@ public:
     void set_local_data_dir(const std::string& dir);
     std::string local_data_dir() const;
 
+    void set_local_log_and_index_paths(const std::string& log_path, const std::string& index_path);
+    std::string local_log_path() const;
+    std::string local_index_path() const;
+
+    void set_producer_tsv_mode(bool enabled);
+    bool producer_tsv_mode() const;
+
     void set_allowed_origins(const std::vector<std::string>& origins);
     void clear_allowed_origins_override();
     std::vector<std::string> allowed_origins() const;
@@ -139,6 +146,9 @@ private:
     bool has_override_origins_ = false;
     std::vector<std::string> override_origins_;
     std::string local_data_dir_ = "data";
+    std::string local_log_path_ = "data/logs.tsv";
+    std::string local_index_path_ = "data/index.tsv";
+    bool producer_tsv_mode_ = false;
     mutable std::mutex local_engine_mutex_;
 
     std::mutex session_mutex_;

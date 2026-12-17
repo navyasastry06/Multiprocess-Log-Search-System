@@ -18,6 +18,7 @@ import {
   Server,
   ShieldCheck,
   Terminal,
+  Trash2,
   Wrench
 } from 'lucide-react';
 import AdminSimulator from '../components/AdminSimulator';
@@ -31,9 +32,11 @@ import {
   searchAdminLogs,
   triggerAdminE1Produce,
   triggerAdminE2Index,
-  triggerAdminE5Recover
+  triggerAdminE5Recover,
+  triggerAdminE5Reset
 } from '../services/e4Api';
 import {
+  SEVERITY_OPTIONS,
   formatEpochUtc,
   getSeverityBadgeClass,
   validateSearchForm
@@ -56,11 +59,19 @@ export default function AdminDashboard({
   const [adminSources, setAdminSources] = useState([]);
 
   // E1 / E2 / E5 pipeline operation controls state
-  const [produceCount, setProduceCount] = useState(100);
-  const [producerId, setProducerId] = useState(1);
+  const [producerCount, setProducerCount] = useState(1);
+  const [recordsPerProducer, setRecordsPerProducer] = useState(10);
+  const [startProducerId, setStartProducerId] = useState(1);
+  const [customSeverity, setCustomSeverity] = useState('');
+  const [customSource, setCustomSource] = useState('');
+  const [customMessage, setCustomMessage] = useState('');
   const [indexMode, setIndexMode] = useState('update');
+  const [confirmReset, setConfirmReset] = useState(false);
   const [opBusy, setOpBusy] = useState('');
   const [opError, setOpError] = useState('');
+  const [e1Result, setE1Result] = useState(null);
+  const [e2Result, setE2Result] = useState(null);
+  const [e5Result, setE5Result] = useState(null);
   const [opOutput, setOpOutput] = useState(null);
 
   // Admin unredacted E3 search state
@@ -139,21 +150,54 @@ export default function AdminDashboard({
     }
   };
 
+  const parsedProducerCount = Number(producerCount);
+  const parsedRecordsPerProducer = Number(recordsPerProducer);
+  const requestedTotalPreview =
+    Number.isInteger(parsedProducerCount) &&
+    parsedProducerCount >= 1 &&
+    Number.isInteger(parsedRecordsPerProducer) &&
+    parsedRecordsPerProducer >= 1
+      ? parsedProducerCount * parsedRecordsPerProducer
+      : null;
+
   const handleRunE1Produce = async (e) => {
     e.preventDefault();
-    const c = Number(produceCount);
-    const p = Number(producerId);
-    if (!Number.isInteger(c) || c < 1 || c > 10000 || !Number.isInteger(p) || p < 1 || p > 1000) {
-      setOpError('E1 produce requires count 1..10000 and producer_id 1..1000.');
+    const pc = Number(producerCount);
+    const rpp = Number(recordsPerProducer);
+    const spid = Number(startProducerId);
+    if (
+      !Number.isInteger(pc) ||
+      pc < 1 ||
+      pc > 1000 ||
+      !Number.isInteger(rpp) ||
+      rpp < 1 ||
+      rpp > 100000 ||
+      !Number.isInteger(spid) ||
+      spid < 1 ||
+      spid > 1000000 ||
+      spid + pc - 1 > 1000000
+    ) {
+      setOpError(
+        'E1 produce requires producers 1..1000, records per producer 1..100000, and starting producer ID 1..1000000.'
+      );
       return;
     }
     setOpBusy('E1');
     setOpError('');
+    setConfirmReset(false);
     try {
       const res = await triggerAdminE1Produce(
-        { count: c, producer_id: p },
+        {
+          producer_count: pc,
+          records_per_producer: rpp,
+          start_producer_id: spid,
+          severity: customSeverity,
+          source: customSource,
+          message: customMessage
+        },
         authSession.csrfToken
       );
+      setE1Result(res);
       setOpOutput(res);
       await loadDiagnostics();
     } catch (err) {
@@ -168,8 +212,10 @@ export default function AdminDashboard({
     const modeToRun = modeOverride || indexMode;
     setOpBusy('E2');
     setOpError('');
+    setConfirmReset(false);
     try {
       const res = await triggerAdminE2Index({ mode: modeToRun }, authSession.csrfToken);
+      setE2Result(res);
       setOpOutput(res);
       await loadDiagnostics();
     } catch (err) {
@@ -183,13 +229,34 @@ export default function AdminDashboard({
   const handleRunE5Recover = async () => {
     setOpBusy('E5');
     setOpError('');
+    setConfirmReset(false);
     try {
       const res = await triggerAdminE5Recover(authSession.csrfToken);
+      setE5Result(res);
       setOpOutput(res);
       await loadDiagnostics();
     } catch (err) {
       if (handleAuthFailure(err)) return;
       setOpError(err instanceof Error ? err.message : 'E5 recovery failed.');
+    } finally {
+      setOpBusy('');
+    }
+  };
+
+  const handleConfirmE5Reset = async () => {
+    setOpBusy('E5_RESET');
+    setOpError('');
+    try {
+      const res = await triggerAdminE5Reset(authSession.csrfToken);
+      setConfirmReset(false);
+      setE1Result(null);
+      setE2Result(null);
+      setE5Result(null);
+      setOpOutput(res);
+      await loadDiagnostics();
+    } catch (err) {
+      if (handleAuthFailure(err)) return;
+      setOpError(err instanceof Error ? err.message : 'Dataset reset failed.');
     } finally {
       setOpBusy('');
     }
@@ -396,9 +463,17 @@ export default function AdminDashboard({
               </div>
 
               <div className="rounded-2xl p-5 border border-[#E5E0D8] bg-white shadow-sm">
-                <div className="text-[11px] text-[#706D67]">PostgreSQL / Supabase Connection</div>
+                <div className="text-[11px] text-[#706D67]">
+                  {adminHealth?.backend === 'local_tsv'
+                    ? 'Producer TSV Storage'
+                    : 'PostgreSQL / Supabase Connection'}
+                </div>
                 <div className="text-lg font-bold text-[#262624] mt-2">
-                  {adminHealth ? (adminHealth.dbConnected ? 'CONNECTED' : 'OFFLINE') : '—'}
+                  {adminHealth
+                    ? adminHealth.backend === 'local_tsv'
+                      ? (adminHealth.e3Ready ? 'LOCAL TSV READY' : 'AWAITING INDEX')
+                      : (adminHealth.dbConnected ? 'CONNECTED' : 'OFFLINE')
+                    : '—'}
                 </div>
                 <div className="text-[11px] text-[#706D67] mt-1">
                   Health check: {adminHealth?.checkMs !== null && adminHealth?.checkMs !== undefined ? `${adminHealth.checkMs.toFixed(1)} ms` : '—'}
@@ -557,43 +632,150 @@ export default function AdminDashboard({
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 font-mono">
-              {/* E1 Produce */}
+              {/* E1 Configurable Multi-Producer Produce */}
               <form
                 onSubmit={handleRunE1Produce}
-                className="rounded-2xl p-6 border border-[#E5E0D8] bg-white shadow-sm flex flex-col gap-4"
+                className="rounded-2xl p-6 border border-[#E5E0D8] bg-white shadow-sm flex flex-col gap-3.5"
               >
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wider text-[#262624]">
-                    E1 — Generate Local TSV Records
+                    E1 — Configurable Log Producers
                   </h3>
                   <p className="text-[11px] text-[#706D67] mt-1">
-                    Calls <code className="bg-[#F2EFE7] px-1 rounded">POST /api/admin/e1/produce</code> with Win32 locking.
+                    Calls <code className="bg-[#F2EFE7] px-1 rounded">POST /api/admin/e1/produce</code> with concurrent producers and OS locking.
                   </p>
                 </div>
 
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="e1-producer-count" className="text-[11px] text-[#706D67]">
+                      Producers (1–1,000)
+                    </label>
+                    <input
+                      id="e1-producer-count"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={producerCount}
+                      onChange={(e) => setProducerCount(e.target.value)}
+                      className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="e1-records-per-producer" className="text-[11px] text-[#706D67]">
+                      Records / Producer
+                    </label>
+                    <input
+                      id="e1-records-per-producer"
+                      type="number"
+                      min={1}
+                      max={100000}
+                      value={recordsPerProducer}
+                      onChange={(e) => setRecordsPerProducer(e.target.value)}
+                      className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="e1-start-producer-id" className="text-[11px] text-[#706D67]">
+                      Start Producer ID
+                    </label>
+                    <input
+                      id="e1-start-producer-id"
+                      type="number"
+                      min={1}
+                      max={1000000}
+                      value={startProducerId}
+                      onChange={(e) => setStartProducerId(e.target.value)}
+                      className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="e1-severity" className="text-[11px] text-[#706D67]">
+                      Severity (Optional)
+                    </label>
+                    <select
+                      id="e1-severity"
+                      value={customSeverity}
+                      onChange={(e) => setCustomSeverity(e.target.value)}
+                      className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
+                    >
+                      <option value="">Default E1 Mix (ERROR/WARN/INFO)</option>
+                      {SEVERITY_OPTIONS.filter((opt) => opt.value !== '').map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[#706D67]">Record Count (1–10,000)</label>
+                  <label htmlFor="e1-source" className="text-[11px] text-[#706D67]">
+                    Source (Optional, e.g. checkout-svc/api)
+                  </label>
                   <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    value={produceCount}
-                    onChange={(e) => setProduceCount(e.target.value)}
+                    id="e1-source"
+                    type="text"
+                    placeholder="Default: producer-<id>"
+                    value={customSource}
+                    onChange={(e) => setCustomSource(e.target.value)}
                     className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
                   />
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[#706D67]">Producer ID (1–1,000)</label>
+                  <label htmlFor="e1-message" className="text-[11px] text-[#706D67]">
+                    Custom Message (Optional)
+                  </label>
                   <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    value={producerId}
-                    onChange={(e) => setProducerId(e.target.value)}
+                    id="e1-message"
+                    type="text"
+                    placeholder="Default: sample operational events"
+                    value={customMessage}
+                    onChange={(e) => setCustomMessage(e.target.value)}
                     className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
                   />
                 </div>
+
+                <div className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-3 py-2 text-[11px] flex items-center justify-between">
+                  <span className="text-[#706D67]">Requested Total Logs:</span>
+                  <strong className="text-[#262624]">
+                    {requestedTotalPreview !== null
+                      ? `${requestedTotalPreview} (${parsedProducerCount} × ${parsedRecordsPerProducer})`
+                      : 'Invalid range'}
+                  </strong>
+                </div>
+
+                {e1Result && (
+                  <div className="rounded-xl border border-[#C5DDD0] bg-[#EFF5F1] p-3 text-[11px] text-[#2F684A] space-y-1.5">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Confirmed Written Logs</span>
+                      <span>
+                        {e1Result.records_written} / {e1Result.requested_records}
+                      </span>
+                    </div>
+                    {Array.isArray(e1Result.producers) && e1Result.producers.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {e1Result.producers.map((p) => (
+                          <span
+                            key={p.producer_id}
+                            className="px-2 py-0.5 rounded-full bg-white border border-[#C5DDD0] text-[#262624]"
+                          >
+                            P{p.producer_id}: {p.records_written}/{p.requested_records}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="text-[10px] text-[#262624]">
+                      New records stay unsearchable until E2 indexing completes.
+                    </div>
+                  </div>
+                )}
 
                 <button
                   type="submit"
@@ -616,9 +798,16 @@ export default function AdminDashboard({
                   </p>
                 </div>
 
+                <div className="p-3 rounded-xl border border-[#E6D5A7] bg-[#FBF6E8] text-[11px] text-[#8A6116]">
+                  Newly produced E1 records are excluded from public and admin search until E2 indexing succeeds.
+                </div>
+
                 <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[#706D67]">Index Mode</label>
+                  <label htmlFor="e2-index-mode" className="text-[11px] text-[#706D67]">
+                    Index Mode
+                  </label>
                   <select
+                    id="e2-index-mode"
                     value={indexMode}
                     onChange={(e) => setIndexMode(e.target.value)}
                     className="border border-[#E5E0D8] bg-[#FAF9F6] rounded-xl px-3 py-2 text-xs text-[#262624]"
@@ -627,6 +816,25 @@ export default function AdminDashboard({
                     <option value="build">Full Rebuild (build)</option>
                   </select>
                 </div>
+
+                {e2Result && (
+                  <div className="rounded-xl border border-[#C5DDD0] bg-[#EFF5F1] p-3 text-[11px] text-[#2F684A] space-y-1">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Index Completed ({e2Result.mode})</span>
+                      <span>{e2Result.checkpoint_valid ? 'Checkpoint VALID' : 'Invalid'}</span>
+                    </div>
+                    <div className="flex justify-between text-[#262624]">
+                      <span>Indexed Records:</span>
+                      <strong>{e2Result.indexed_records}</strong>
+                    </div>
+                    <div className="flex justify-between text-[#262624]">
+                      <span>Log Offset / Index Size:</span>
+                      <span>
+                        {e2Result.log_offset} B / {e2Result.index_size} B
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-auto flex flex-col gap-2">
                   <button
@@ -641,14 +849,14 @@ export default function AdminDashboard({
                 </div>
               </div>
 
-              {/* E5 Recover */}
+              {/* E5 Recover & Dataset Reset */}
               <div className="rounded-2xl p-6 border border-[#E5E0D8] bg-white shadow-sm flex flex-col gap-4">
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wider text-[#262624]">
-                    E5 — Fault Recovery &amp; Reconcile
+                    E5 — Fault Recovery &amp; Lifecycle
                   </h3>
                   <p className="text-[11px] text-[#706D67] mt-1">
-                    Calls <code className="bg-[#F2EFE7] px-1 rounded">POST /api/admin/e5/recover</code> to trim torn lines &amp; repair checkpoint/index.
+                    Calls <code className="bg-[#F2EFE7] px-1 rounded">POST /api/admin/e5/recover</code> to trim torn lines, remove duplicates &amp; rebuild index.
                   </p>
                 </div>
 
@@ -656,15 +864,70 @@ export default function AdminDashboard({
                   Serializes safely on backend <code className="text-[#262624]">local_engine_mutex()</code>.
                 </div>
 
-                <button
-                  type="button"
-                  disabled={opBusy !== ''}
-                  onClick={handleRunE5Recover}
-                  className="mt-auto rounded-full py-2.5 bg-[#262624] hover:bg-[#3D3A36] disabled:bg-[#887B70] text-white text-xs font-semibold flex items-center justify-center gap-2"
-                >
-                  {opBusy === 'E5' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Run E5 Recovery</span>
-                </button>
+                {e5Result && (
+                  <div className="rounded-xl border border-[#C5DDD0] bg-[#EFF5F1] p-3 text-[11px] text-[#2F684A] space-y-1">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Recovery Completed</span>
+                      <span>{e5Result.checkpoint_valid ? 'Checkpoint VALID' : 'Unindexed'}</span>
+                    </div>
+                    <div className="flex justify-between text-[#262624]">
+                      <span>Recovered / Indexed:</span>
+                      <strong>
+                        {e5Result.surviving_records} / {e5Result.indexed_records}
+                      </strong>
+                    </div>
+                    <div className="text-[10px] text-[#706D67]">{e5Result.report}</div>
+                  </div>
+                )}
+
+                <div className="mt-auto flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={opBusy !== ''}
+                    onClick={handleRunE5Recover}
+                    className="rounded-full py-2.5 bg-[#262624] hover:bg-[#3D3A36] disabled:bg-[#887B70] text-white text-xs font-semibold flex items-center justify-center gap-2"
+                  >
+                    {opBusy === 'E5' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Run E5 Recovery</span>
+                  </button>
+
+                  {!confirmReset ? (
+                    <button
+                      type="button"
+                      disabled={opBusy !== ''}
+                      onClick={() => setConfirmReset(true)}
+                      className="rounded-full py-2 border border-[#E7BFB5] bg-[#FDF1ED] hover:bg-[#F9E3DC] disabled:opacity-50 text-[#9E3B24] text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Reset Local Dataset…</span>
+                    </button>
+                  ) : (
+                    <div className="rounded-xl border border-[#E7BFB5] bg-[#FDF1ED] p-3 space-y-2 text-[11px]">
+                      <div className="font-bold text-[#9E3B24]">
+                        Confirm deleting local logs.tsv, index.tsv &amp; checkpoint?
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={opBusy !== ''}
+                          onClick={handleConfirmE5Reset}
+                          className="flex-1 rounded-full py-1.5 bg-[#9E3B24] hover:bg-[#822E1B] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          {opBusy === 'E5_RESET' && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>Confirm Reset</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={opBusy !== ''}
+                          onClick={() => setConfirmReset(false)}
+                          className="px-3 py-1.5 rounded-full border border-[#E5E0D8] bg-white text-[#262624] font-medium"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 

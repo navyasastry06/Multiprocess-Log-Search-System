@@ -1,3 +1,5 @@
+> **Note:** This is a historical project progress log and early PRD preserved for context. For the current repository structure, build commands (`backend/`), CLI usage, HTTP APIs, frontend setup, and test suites, see the root [README.md](../README.md).
+
 # 1. Project Progress So Far
 
 **Project:** Multiprocess Search Engine with Persistent Index
