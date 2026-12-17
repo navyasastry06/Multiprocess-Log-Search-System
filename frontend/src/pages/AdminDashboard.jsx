@@ -37,18 +37,25 @@ import {
 } from '../services/e4Api';
 import {
   SEVERITY_OPTIONS,
+  buildAdminHash,
   formatEpochUtc,
   getSeverityBadgeClass,
+  hasSearchCriteria,
+  normalizeLimit,
+  normalizeOffset,
   validateSearchForm
 } from '../utils/searchValidation';
 
 export default function AdminDashboard({
   authSession,
+  adminRouteState,
+  onSyncAdminRoute,
   onLoggedOut,
   onSessionExpired,
   onNavigate
 }) {
-  const [adminTab, setAdminTab] = useState('DIAGNOSTICS'); // 'DIAGNOSTICS' | 'OPERATIONS' | 'SEARCH' | 'SIMULATOR'
+  const adminTab = adminRouteState?.tab || 'DIAGNOSTICS'; // 'DIAGNOSTICS' | 'OPERATIONS' | 'SEARCH' | 'SIMULATOR'
+  const urlSearchParams = adminRouteState?.searchParams || {};
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Diagnostics state
@@ -76,16 +83,16 @@ export default function AdminDashboard({
 
   // Admin unredacted E3 search state
   const [searchValues, setSearchValues] = useState({
-    q: '',
-    mode: 'and',
-    severity: '',
-    source: '',
-    component: '',
-    from: '',
-    to: '',
-    limit: 20
+    q: urlSearchParams.q || '',
+    mode: urlSearchParams.mode || 'and',
+    severity: urlSearchParams.severity || '',
+    source: urlSearchParams.source || '',
+    component: urlSearchParams.component || '',
+    from: urlSearchParams.from || '',
+    to: urlSearchParams.to || '',
+    limit: normalizeLimit(urlSearchParams.limit)
   });
-  const [searchOffset, setSearchOffset] = useState(0);
+  const [searchOffset, setSearchOffset] = useState(normalizeOffset(urlSearchParams.offset));
   const [searchValidationErr, setSearchValidationErr] = useState('');
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState('');
@@ -94,6 +101,30 @@ export default function AdminDashboard({
   const [expandedRows, setExpandedRows] = useState({});
   const adminSearchCtrlRef = useRef(null);
   const adminSearchSeqRef = useRef(0);
+
+  useEffect(() => {
+    setSearchValues({
+      q: urlSearchParams.q || '',
+      mode: urlSearchParams.mode || 'and',
+      severity: urlSearchParams.severity || '',
+      source: urlSearchParams.source || '',
+      component: urlSearchParams.component || '',
+      from: urlSearchParams.from || '',
+      to: urlSearchParams.to || '',
+      limit: normalizeLimit(urlSearchParams.limit)
+    });
+    setSearchOffset(normalizeOffset(urlSearchParams.offset));
+  }, [
+    urlSearchParams.q,
+    urlSearchParams.mode,
+    urlSearchParams.severity,
+    urlSearchParams.source,
+    urlSearchParams.component,
+    urlSearchParams.from,
+    urlSearchParams.to,
+    urlSearchParams.limit,
+    urlSearchParams.offset
+  ]);
 
   const handleAuthFailure = useCallback(
     (err) => {
@@ -139,6 +170,11 @@ export default function AdminDashboard({
   }, [loadDiagnostics]);
 
   const handleLogout = async () => {
+    if (adminSearchCtrlRef.current) {
+      adminSearchCtrlRef.current.abort();
+      adminSearchCtrlRef.current = null;
+    }
+    adminSearchSeqRef.current += 1;
     setIsLoggingOut(true);
     try {
       await logoutAdmin(authSession.csrfToken);
@@ -262,54 +298,142 @@ export default function AdminDashboard({
     }
   };
 
-  const executeAdminSearch = async (overrides = {}) => {
-    const next = {
-      q: overrides.q !== undefined ? overrides.q : searchValues.q,
-      mode: overrides.mode !== undefined ? overrides.mode : searchValues.mode,
-      severity: overrides.severity !== undefined ? overrides.severity : searchValues.severity,
-      source: overrides.source !== undefined ? overrides.source : searchValues.source,
-      component: overrides.component !== undefined ? overrides.component : searchValues.component,
-      from: overrides.from !== undefined ? overrides.from : searchValues.from,
-      to: overrides.to !== undefined ? overrides.to : searchValues.to,
-      limit: overrides.limit !== undefined ? overrides.limit : searchValues.limit,
-      offset: overrides.offset !== undefined ? overrides.offset : 0
-    };
+  const runAdminSearchRequest = useCallback(
+    async (params) => {
+      const vErr = validateSearchForm(params);
+      if (vErr) {
+        setSearchValidationErr(vErr);
+        setSearchResult(null);
+        setSearchBrowserMs(null);
+        setSearchLoading(false);
+        return;
+      }
 
+      if (adminSearchCtrlRef.current) {
+        adminSearchCtrlRef.current.abort();
+      }
+      const controller = new AbortController();
+      adminSearchCtrlRef.current = controller;
+      const seq = ++adminSearchSeqRef.current;
+
+      setSearchValidationErr('');
+      setSearchError('');
+      setSearchLoading(true);
+      setExpandedRows({});
+
+      try {
+        const { data, browserLatencyMs } = await searchAdminLogs(params, {
+          signal: controller.signal
+        });
+        if (seq !== adminSearchSeqRef.current) return;
+        setSearchOffset(normalizeOffset(params.offset));
+        setSearchResult(data);
+        setSearchBrowserMs(browserLatencyMs);
+      } catch (err) {
+        if (err && err.isAborted) return;
+        if (handleAuthFailure(err)) return;
+        if (seq !== adminSearchSeqRef.current) return;
+        setSearchResult(null);
+        setSearchBrowserMs(null);
+        setSearchError(err instanceof Error ? err.message : 'Administrator search failed.');
+      } finally {
+        if (seq === adminSearchSeqRef.current) {
+          setSearchLoading(false);
+          adminSearchCtrlRef.current = null;
+        }
+      }
+    },
+    [handleAuthFailure]
+  );
+
+  useEffect(() => {
+    if (adminTab !== 'SEARCH' || !hasSearchCriteria(urlSearchParams)) {
+      if (adminSearchCtrlRef.current) {
+        adminSearchCtrlRef.current.abort();
+        adminSearchCtrlRef.current = null;
+      }
+      adminSearchSeqRef.current += 1;
+      setSearchResult(null);
+      setSearchBrowserMs(null);
+      setSearchError('');
+      setSearchValidationErr('');
+      setSearchLoading(false);
+      return;
+    }
+
+    runAdminSearchRequest({
+      q: urlSearchParams.q || '',
+      mode: urlSearchParams.mode || 'and',
+      severity: urlSearchParams.severity || '',
+      source: urlSearchParams.source || '',
+      component: urlSearchParams.component || '',
+      from: urlSearchParams.from || '',
+      to: urlSearchParams.to || '',
+      limit: normalizeLimit(urlSearchParams.limit),
+      offset: normalizeOffset(urlSearchParams.offset)
+    });
+
+    return () => {
+      if (adminSearchCtrlRef.current) {
+        adminSearchCtrlRef.current.abort();
+        adminSearchCtrlRef.current = null;
+      }
+      adminSearchSeqRef.current += 1;
+    };
+  }, [
+    adminTab,
+    urlSearchParams.q,
+    urlSearchParams.mode,
+    urlSearchParams.severity,
+    urlSearchParams.source,
+    urlSearchParams.component,
+    urlSearchParams.from,
+    urlSearchParams.to,
+    urlSearchParams.limit,
+    urlSearchParams.offset,
+    runAdminSearchRequest
+  ]);
+
+  const handleAdminSearchSubmit = (e) => {
+    e.preventDefault();
+    const next = {
+      q: searchValues.q,
+      mode: searchValues.mode,
+      severity: searchValues.severity,
+      source: searchValues.source,
+      component: searchValues.component,
+      from: searchValues.from,
+      to: searchValues.to,
+      limit: normalizeLimit(searchValues.limit),
+      offset: 0
+    };
     const vErr = validateSearchForm(next);
     if (vErr) {
       setSearchValidationErr(vErr);
       return;
     }
-
-    if (adminSearchCtrlRef.current) adminSearchCtrlRef.current.abort();
-    const controller = new AbortController();
-    adminSearchCtrlRef.current = controller;
-    const seq = ++adminSearchSeqRef.current;
-
-    setSearchValidationErr('');
-    setSearchError('');
-    setSearchLoading(true);
-    setExpandedRows({});
-
-    try {
-      const { data, browserLatencyMs } = await searchAdminLogs(next, { signal: controller.signal });
-      if (seq !== adminSearchSeqRef.current) return;
-      setSearchOffset(next.offset);
-      setSearchResult(data);
-      setSearchBrowserMs(browserLatencyMs);
-    } catch (err) {
-      if (err && err.isAborted) return;
-      if (handleAuthFailure(err)) return;
-      if (seq !== adminSearchSeqRef.current) return;
-      setSearchResult(null);
-      setSearchBrowserMs(null);
-      setSearchError(err instanceof Error ? err.message : 'Administrator search failed.');
-    } finally {
-      if (seq === adminSearchSeqRef.current) {
-        setSearchLoading(false);
-        adminSearchCtrlRef.current = null;
-      }
+    const nextHash = buildAdminHash('SEARCH', next);
+    const currentHash = String(window.location.hash || '').replace(/^#/, '');
+    if (nextHash === currentHash) {
+      runAdminSearchRequest(next);
+    } else {
+      onSyncAdminRoute('SEARCH', next);
     }
+  };
+
+  const goToAdminOffset = (nextOffset) => {
+    if (searchLoading) return;
+    onSyncAdminRoute('SEARCH', {
+      q: urlSearchParams.q || '',
+      mode: urlSearchParams.mode || 'and',
+      severity: urlSearchParams.severity || '',
+      source: urlSearchParams.source || '',
+      component: urlSearchParams.component || '',
+      from: urlSearchParams.from || '',
+      to: urlSearchParams.to || '',
+      limit: activeLimit,
+      offset: Math.max(0, nextOffset)
+    });
   };
 
   const results = searchResult && Array.isArray(searchResult.results) ? searchResult.results : [];
@@ -318,7 +442,7 @@ export default function AdminDashboard({
   const activeLimit =
     searchResult && searchResult.query && Number(searchResult.query.limit) > 0
       ? Number(searchResult.query.limit)
-      : searchValues.limit;
+      : normalizeLimit(urlSearchParams.limit);
   const activeOffset =
     searchResult && searchResult.query && typeof searchResult.query.offset === 'number'
       ? Number(searchResult.query.offset)
@@ -374,7 +498,7 @@ export default function AdminDashboard({
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setAdminTab(tab.id)}
+                    onClick={() => onSyncAdminRoute(tab.id, null)}
                     className={`flex items-center gap-1.5 px-3.5 py-1 rounded-full font-medium transition-colors ${
                       adminTab === tab.id
                         ? 'bg-[#262624] text-[#FAF9F6]'
@@ -961,12 +1085,12 @@ export default function AdminDashboard({
                   setSearchValues(next);
                   if (searchValidationErr) setSearchValidationErr('');
                 }}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  executeAdminSearch({ offset: 0 });
-                }}
+                onSubmit={handleAdminSearchSubmit}
                 onClear={() => {
-                  if (adminSearchCtrlRef.current) adminSearchCtrlRef.current.abort();
+                  if (adminSearchCtrlRef.current) {
+                    adminSearchCtrlRef.current.abort();
+                    adminSearchCtrlRef.current = null;
+                  }
                   adminSearchSeqRef.current += 1;
                   setSearchValues({
                     q: '',
@@ -980,13 +1104,29 @@ export default function AdminDashboard({
                   });
                   setSearchOffset(0);
                   setSearchResult(null);
+                  setSearchBrowserMs(null);
                   setSearchError('');
                   setSearchValidationErr('');
+                  onSyncAdminRoute('SEARCH', null);
                 }}
                 onPageSizeChange={(newLimit) => {
-                  setSearchValues((prev) => ({ ...prev, limit: newLimit }));
-                  setSearchOffset(0);
-                  if (searchResult) executeAdminSearch({ limit: newLimit, offset: 0 });
+                  if (searchLoading) return;
+                  const normalized = normalizeLimit(newLimit);
+                  if (hasSearchCriteria(urlSearchParams) && !validateSearchForm(urlSearchParams)) {
+                    onSyncAdminRoute('SEARCH', {
+                      q: urlSearchParams.q || '',
+                      mode: urlSearchParams.mode || 'and',
+                      severity: urlSearchParams.severity || '',
+                      source: urlSearchParams.source || '',
+                      component: urlSearchParams.component || '',
+                      from: urlSearchParams.from || '',
+                      to: urlSearchParams.to || '',
+                      limit: normalized,
+                      offset: 0
+                    });
+                  } else {
+                    setSearchValues((prev) => ({ ...prev, limit: normalized }));
+                  }
                 }}
               />
 
@@ -1019,7 +1159,7 @@ export default function AdminDashboard({
                       <button
                         type="button"
                         disabled={activeOffset === 0 || searchLoading}
-                        onClick={() => executeAdminSearch({ offset: Math.max(0, activeOffset - activeLimit) })}
+                        onClick={() => goToAdminOffset(Math.max(0, activeOffset - activeLimit))}
                         className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-[#E5E0D8] bg-white hover:bg-[#F2EFE7] disabled:opacity-40"
                       >
                         <ChevronLeft className="w-3.5 h-3.5" />
@@ -1031,7 +1171,7 @@ export default function AdminDashboard({
                       <button
                         type="button"
                         disabled={activeOffset + activeLimit >= totalMatches || searchLoading}
-                        onClick={() => executeAdminSearch({ offset: activeOffset + activeLimit })}
+                        onClick={() => goToAdminOffset(activeOffset + activeLimit)}
                         className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-[#E5E0D8] bg-white hover:bg-[#F2EFE7] disabled:opacity-40"
                       >
                         <span>Next</span>

@@ -5,7 +5,12 @@ import LoginPage from './pages/LoginPage';
 import PublicLandingPage from './pages/PublicLandingPage';
 import SearchResultsPage from './pages/SearchResultsPage';
 import { fetchAuthSession } from './services/e4Api';
-import { buildSearchHash, parseSearchHash } from './utils/searchValidation';
+import {
+  buildAdminHash,
+  buildSearchHash,
+  parseAdminHash,
+  parseSearchHash
+} from './utils/searchValidation';
 
 function parseLocationRoute(hashStr) {
   const clean = String(hashStr || '').replace(/^#/, '');
@@ -13,15 +18,15 @@ function parseLocationRoute(hashStr) {
   const path = (qIdx >= 0 ? clean.slice(0, qIdx) : clean).toLowerCase();
 
   if (path === 'search') {
-    return { route: 'search', searchParams: parseSearchHash(hashStr) };
+    return { route: 'search', searchParams: parseSearchHash(hashStr), adminState: null };
   }
   if (path === 'admin' || path === 'dashboard' || path === 'simulator' || path === 'app') {
-    return { route: 'admin', searchParams: null };
+    return { route: 'admin', searchParams: null, adminState: parseAdminHash(hashStr) };
   }
   if (path === 'login' || path === 'admin-login' || path === 'register') {
-    return { route: 'login', searchParams: null };
+    return { route: 'login', searchParams: null, adminState: null };
   }
-  return { route: 'landing', searchParams: null };
+  return { route: 'landing', searchParams: null, adminState: null };
 }
 
 export default function App() {
@@ -71,7 +76,7 @@ export default function App() {
   useEffect(() => {
     if (locState.route === 'login' && authSession.sessionChecked && authSession.authenticated) {
       window.location.hash = 'admin';
-      setLocState({ route: 'admin', searchParams: null });
+      setLocState(parseLocationRoute('#admin'));
     }
   }, [locState.route, authSession.sessionChecked, authSession.authenticated]);
 
@@ -94,6 +99,13 @@ export default function App() {
     window.scrollTo(0, 0);
   }, []);
 
+  const handleSyncAdminRoute = useCallback((tab, nextSearchParams = null) => {
+    const nextHash = buildAdminHash(tab, nextSearchParams);
+    window.location.hash = nextHash;
+    setLocState(parseLocationRoute(`#${nextHash}`));
+    window.scrollTo(0, 0);
+  }, []);
+
   const handleLoginSuccess = useCallback((sess) => {
     setAuthSession({
       sessionChecked: true,
@@ -102,8 +114,13 @@ export default function App() {
       username: sess.username || '',
       csrfToken: sess.csrfToken || ''
     });
-    window.location.hash = 'admin';
-    setLocState({ route: 'admin', searchParams: null });
+    const current = parseLocationRoute(window.location.hash);
+    if (current.route === 'admin' && current.adminState) {
+      setLocState(current);
+    } else {
+      window.location.hash = 'admin';
+      setLocState(parseLocationRoute('#admin'));
+    }
     window.scrollTo(0, 0);
   }, []);
 
@@ -115,8 +132,16 @@ export default function App() {
       username: '',
       csrfToken: ''
     }));
-    window.location.hash = '';
-    setLocState({ route: 'landing', searchParams: null });
+    if (window.history && typeof window.history.replaceState === 'function') {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}`
+      );
+    } else {
+      window.location.hash = '';
+    }
+    setLocState(parseLocationRoute(''));
     window.scrollTo(0, 0);
   }, []);
 
@@ -128,8 +153,16 @@ export default function App() {
       username: '',
       csrfToken: ''
     }));
-    window.location.hash = 'admin-login';
-    setLocState({ route: 'login', searchParams: null });
+    if (window.history && typeof window.history.replaceState === 'function') {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}#admin-login`
+      );
+    } else {
+      window.location.hash = 'admin-login';
+    }
+    setLocState(parseLocationRoute('#admin-login'));
   }, []);
 
   if (locState.route === 'admin') {
@@ -153,6 +186,8 @@ export default function App() {
     return (
       <AdminDashboard
         authSession={authSession}
+        adminRouteState={locState.adminState}
+        onSyncAdminRoute={handleSyncAdminRoute}
         onLoggedOut={handleLoggedOut}
         onSessionExpired={handleSessionExpired}
         onNavigate={handleNavigate}
@@ -165,6 +200,8 @@ export default function App() {
       return (
         <AdminDashboard
           authSession={authSession}
+          adminRouteState={locState.adminState || { tab: 'DIAGNOSTICS', searchParams: parseAdminHash('#admin').searchParams }}
+          onSyncAdminRoute={handleSyncAdminRoute}
           onLoggedOut={handleLoggedOut}
           onSessionExpired={handleSessionExpired}
           onNavigate={handleNavigate}

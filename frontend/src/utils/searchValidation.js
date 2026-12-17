@@ -97,11 +97,9 @@ export function normalizeOffset(val) {
   return Math.floor(n);
 }
 
-export function parseSearchHash(hashStr = '') {
-  const clean = String(hashStr || '').replace(/^#/, '');
-  const qIdx = clean.indexOf('?');
-  const rawQuery = qIdx >= 0 ? clean.slice(qIdx + 1) : '';
-  const sp = new URLSearchParams(rawQuery);
+const VALID_ADMIN_TABS = ['DIAGNOSTICS', 'OPERATIONS', 'SEARCH', 'SIMULATOR'];
+
+function parseParamsObject(sp) {
   return {
     q: sp.get('q') ?? '',
     mode: (sp.get('mode') || '').toLowerCase() === 'or' ? 'or' : 'and',
@@ -115,8 +113,7 @@ export function parseSearchHash(hashStr = '') {
   };
 }
 
-export function buildSearchHash(state = {}) {
-  const params = new URLSearchParams();
+function appendSearchQueryParams(params, state = {}, omitDefaultLimitWhenEmpty = false) {
   const q = String(state.q ?? '').trim();
   const mode = String(state.mode || 'and').toLowerCase() === 'or' ? 'or' : 'and';
   const severity = String(state.severity ?? '').trim();
@@ -126,9 +123,10 @@ export function buildSearchHash(state = {}) {
   const to = String(state.to ?? '').trim();
   const limit = normalizeLimit(state.limit);
   const offset = normalizeOffset(state.offset);
+  const anyFilter = Boolean(q || severity || source || component || from || to);
 
   if (q) params.set('q', q);
-  if (mode !== 'and' || q || severity || source || component || from || to) {
+  if (mode !== 'and' || anyFilter) {
     params.set('mode', mode);
   }
   if (severity) params.set('severity', severity);
@@ -136,11 +134,66 @@ export function buildSearchHash(state = {}) {
   if (component) params.set('component', component);
   if (from) params.set('from', from);
   if (to) params.set('to', to);
-  if (limit !== 20 || params.toString()) params.set('limit', String(limit));
+  if (limit !== 20 || anyFilter || (!omitDefaultLimitWhenEmpty && params.toString())) {
+    params.set('limit', String(limit));
+  }
   if (offset > 0) params.set('offset', String(offset));
+}
 
+export function parseSearchHash(hashStr = '') {
+  const clean = String(hashStr || '').replace(/^#/, '');
+  const qIdx = clean.indexOf('?');
+  const rawQuery = qIdx >= 0 ? clean.slice(qIdx + 1) : '';
+  return parseParamsObject(new URLSearchParams(rawQuery));
+}
+
+export function buildSearchHash(state = {}) {
+  const params = new URLSearchParams();
+  appendSearchQueryParams(params, state, false);
   const qs = params.toString();
   return qs ? `search?${qs}` : 'search';
+}
+
+export function parseAdminHash(hashStr = '') {
+  const clean = String(hashStr || '').replace(/^#/, '');
+  const qIdx = clean.indexOf('?');
+  const pathPart = (qIdx >= 0 ? clean.slice(0, qIdx) : clean).toLowerCase();
+  const rawQuery = qIdx >= 0 ? clean.slice(qIdx + 1) : '';
+  const sp = new URLSearchParams(rawQuery);
+  const rawTab = String(sp.get('tab') || '').trim().toUpperCase();
+  const searchParams = parseParamsObject(sp);
+
+  let tab = 'DIAGNOSTICS';
+  if (VALID_ADMIN_TABS.includes(rawTab)) {
+    tab = rawTab;
+  } else if (pathPart === 'simulator') {
+    tab = 'SIMULATOR';
+  } else if (hasSearchCriteria(searchParams)) {
+    tab = 'SEARCH';
+  }
+
+  return { tab, searchParams };
+}
+
+export function buildAdminHash(tab = 'DIAGNOSTICS', searchState = null) {
+  const normTab = VALID_ADMIN_TABS.includes(String(tab || '').toUpperCase())
+    ? String(tab).toUpperCase()
+    : 'DIAGNOSTICS';
+
+  const params = new URLSearchParams();
+  if (normTab === 'OPERATIONS') {
+    params.set('tab', 'operations');
+  } else if (normTab === 'SIMULATOR') {
+    params.set('tab', 'simulator');
+  } else if (normTab === 'SEARCH') {
+    params.set('tab', 'search');
+    if (searchState && hasSearchCriteria(searchState)) {
+      appendSearchQueryParams(params, searchState, true);
+    }
+  }
+
+  const qs = params.toString();
+  return qs ? `admin?${qs}` : 'admin';
 }
 
 export function formatEpochUtc(epochSeconds, isComplete) {
